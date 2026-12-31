@@ -10997,6 +10997,114 @@
  }
  
  
+--- a/src/status-icons-box.c
++++ b/src/status-icons-box.c
+@@ -21,7 +21,8 @@
+  * expand and allocates spaces for children it can fit in the given width. It does this by going
+  * through the list of children in the descending order of priority and allocates them the space
+  * they demand. Once the available width is less than what the child demands, it stops the
+- * allocation.
++ * allocation. A box that is aligned to the end goes through the list from its end instead, so
++ * what sits at the edge stays.
+  *
+  * `PhoshStatusIconsBox` is used to display status-icons in the top-panel. As the top-panel has a
+  * limited width and scrolling is not okay, it is better to display only the status-icons that can
+@@ -170,6 +171,8 @@
+   GtkAllocation rect;
+   gboolean rtl = gtk_widget_get_direction (widget) == GTK_TEXT_DIR_RTL;
+   int start, step, end;
++  int n_children, first = 0, last;
++  gboolean from_end;
+ 
+   g_debug ("%p: Got allocation x = %d, y = %d, width = %d, height = %d, "
+            "spacing = %d, RTL = %d, align = %s",
+@@ -178,8 +181,17 @@
+ 
+   gtk_widget_set_allocation (widget, allocation);
+ 
++  /* A box that is aligned to the end keeps its last children when space runs out: in the top bar
++     these are the battery and the networks, which sit next to the screen's edge. The others give
++     way first. Any other box keeps its first children. */
++  from_end = self->align == GTK_ALIGN_END;
++  n_children = self->children->len;
++  last = n_children;
++  g_array_set_size (array, n_children);
++
+   avail_width = allocation->width;
+-  for (int i = 0; i < self->children->len; i++) {
++  for (int k = 0; k < n_children; k++) {
++    int i = from_end ? n_children - 1 - k : k;
+     GtkWidget *child = g_ptr_array_index (self->children, i);
+     int child_width = 0;
+     int min_width = 0;
+@@ -187,20 +199,22 @@
+ 
+     gtk_widget_get_preferred_width_for_height (child, allocation->height, &min_width, &nat_width);
+ 
+-    if (nat_width == 0) {
+-      child_width = 0;
+-      g_array_append_val (array, child_width);
++    if (nat_width == 0)
+       continue;
+-    }
+ 
+-    if (nat_width <= avail_width)
++    if (nat_width <= avail_width) {
+       child_width = nat_width;
+-    else if (min_width <= avail_width)
++    } else if (min_width <= avail_width) {
+       child_width = avail_width;
+-    else
++    } else {
++      if (from_end)
++        first = i + 1;
++      else
++        last = i;
+       break;
++    }
+ 
+-    g_array_append_val (array, child_width);
++    g_array_index (array, int, i) = child_width;
+     avail_width -= (child_width + self->spacing);
+   }
+   avail_width += self->spacing;
+@@ -215,13 +229,13 @@
+            self, avail_width, rtl, align_nick, allocation->x);
+ 
+   if (rtl) {
+-    start = array->len - 1;
++    start = last - 1;
+     step = -1;
+-    end = -1;
++    end = first - 1;
+   } else {
+-    start = 0;
++    start = first;
+     step = 1;
+-    end = array->len;
++    end = last;
+   }
+ 
+   g_debug ("%p: Starting allocation index = %d as RTL = %d", self, start, rtl);
+@@ -240,13 +254,15 @@
+   rect.y = -1;
+   rect.width = 0;
+   rect.height = 0;
+-  for (int i = array->len; i < self->children->len; i++) {
++  for (int i = 0; i < n_children; i++) {
+     GtkWidget *child = g_ptr_array_index (self->children, i);
+-    gtk_widget_size_allocate (child, &rect);
++
++    if (i < first || i >= last)
++      gtk_widget_size_allocate (child, &rect);
+   }
+ 
+   g_debug ("%p: Allocated space for %d / %d children",
+-           self, array->len, self->children->len);
++           self, last - first, n_children);
+ }
+ 
+ 
 --- a/src/style-manager.c
 +++ b/src/style-manager.c
 @@ -70,8 +70,10 @@
