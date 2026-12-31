@@ -479,6 +479,34 @@
  
  #include <phosh-plugin.h>
  
+@@ -36,6 +36,7 @@
+   GSettings       *settings;
+   GSettings       *screensaver_settings;
+   AdwSwitchRow    *shuffle_switch;
++  AdwSwitchRow    *depth_switch;
+   AdwSwitchRow    *require_unlock_switch;
+   AdwSwitchRow    *wallpaper_switch;
+   GtkWidget       *lock_delay_adjustment;
+@@ -118,6 +119,7 @@
+   gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, lock_delay_adjustment);
+   gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, require_unlock_switch);
+   gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, shuffle_switch);
++  gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, depth_switch);
+   gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, toast_overlay);
+   gtk_widget_class_bind_template_child (widget_class, MsLockscreenPanel, wallpaper_switch);
+ 
+@@ -139,6 +141,11 @@
+                                    G_OBJECT (self->require_unlock_switch), "active",
+                                    G_SETTINGS_BIND_DEFAULT);
+   gtk_widget_set_visible (GTK_WIDGET (self->require_unlock_switch), found);
++  /* Only shells that know how to do it have the key */
++  found = ms_schema_bind_property ("sm.puri.phosh", "lockscreen-depth",
++                                   G_OBJECT (self->depth_switch), "active",
++                                   G_SETTINGS_BIND_DEFAULT);
++  gtk_widget_set_visible (GTK_WIDGET (self->depth_switch), found);
+ 
+   self->screensaver_settings = g_settings_new (SCREENSAVER_SCHEMA_ID);
+   g_settings_bind_with_mapping (self->screensaver_settings,
 --- a/src/ms-main.c
 +++ b/src/ms-main.c
 @@ -27,7 +27,7 @@
@@ -697,6 +725,20 @@
    <requires lib="gtk" version="4.0"/>
    <template class="MsLockscreenPanel" parent="MsPanel">
      <child>
+@@ -71,6 +71,13 @@
+                         <property name="subtitle" translatable="yes">Whether to show a colorful wallpaper</property>
+                       </object>
+                     </child>
++                    <child>
++                      <object class="AdwSwitchRow" id="depth_switch">
++                        <property name="title" translatable="yes">Clock behind the picture</property>
++                        <property name="subtitle" translatable="yes">The clock stands behind the hills, trees or buildings of the wallpaper</property>
++                        <property name="sensitive" bind-source="wallpaper_switch" bind-property="active" bind-flags="sync-create"/>
++                      </object>
++                    </child>
+                   </object>
+                 </child>
+ 
 --- a/src/ui/ms-osk-add-shortcut-dialog.ui
 +++ b/src/ui/ms-osk-add-shortcut-dialog.ui
 @@ -1,5 +1,5 @@

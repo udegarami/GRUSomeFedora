@@ -34,8 +34,9 @@ wallpaper, a clock and widgets, and the apps one swipe away.
   above it, and the foreground is painted over the clock. While the page slides up to the keypad the clock rises out and the
   foreground stays. A picture without a clear skyline keeps the usual lock screen. A cut-out file next to the picture wins over the
   search (`beach.jpg` → `beach.depth.png`, grey, white where the foreground is; an all black one switches the effect off for that
-  picture); `tools/depth-mask/grus-depth-mask PICTURE` makes one and shows what the search finds. Switch for all pictures:
-  `gsettings set sm.puri.phosh lockscreen-depth false`.
+  picture); `tools/depth-mask/grus-depth-mask PICTURE` makes one and shows what the search finds. Where the upper edge of the
+  foreground is flat (the sea's horizon) every digit is covered alike, so the clock stands less deep there. Switch: Settings › Phone ›
+  Lock Screen › "Clock behind the picture" (`sm.puri.phosh lockscreen-depth`).
 * The lock screen asks for its picture again when it is shown without one (`lockscreen-manager.c`): on the phone the picture was
   lost at the start of the session and the lock screen stayed black until the settings changed.
 
