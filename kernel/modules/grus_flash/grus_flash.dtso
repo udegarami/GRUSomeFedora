@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Mi 9 SE: the two rear flash LEDs hang on channels 1 and 2 of the PM660L. The stock system uses up to 1000 mA on each for
+ * the flash and 500 mA on both together for the flashlight; the driver splits the current evenly. */
+/dts-v1/;
+/plugin/;
+/ {
+	fragment@0 {
+		target-path = "/soc@0/spmi@c440000/pmic@3/led-controller@d300";
+		__overlay__ {
+			status = "okay";
+			led-0 {
+				function = "flash";
+				color = <0>; /* white */
+				led-sources = <1>, <2>;
+				led-max-microamp = <500000>;
+				flash-max-microamp = <1500000>;
+				flash-max-timeout-us = <1280000>;
+			};
+		};
+	};
+};

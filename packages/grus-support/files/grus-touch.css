@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: MIT
+/*
+ * Touch sizes for GTK 4 / libadwaita apps on a phone.
+ * libadwaita's controls are 34 px high: 6.0 mm on this screen (0.1765 mm per px). A finger needs
+ * 7 mm at the very least and 9.2 mm to stop missing (Parhi, Karlson, Bederson 2006); Android's own
+ * minimum on this screen is 48 px = 8.5 mm. Everything pressed often gets 48 px here.
+ * Heights grow everywhere (pages scroll); widths only in bars, where the row still fits 360 px.
+ * The padding above and below is set to 0 so that 48 means 48 whatever kind of button it is;
+ * what is inside a button is centred anyway.
+ */
+button,
+menubutton > button,
+splitbutton > button,
+splitbutton > menubutton > button,
+dropdown > button,
+combobox > button {
+  min-height: 48px;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+entry,
+spinbutton,
+checkbutton,
+tabbar tab {
+  min-height: 48px;
+}
+
+/* buttons that are only a picture: 48 px wide as well, in bars and where they stand alone and round */
+headerbar button.image-button,
+headerbar menubutton > button,
+headerbar button.toggle,
+actionbar button.image-button,
+searchbar button.image-button,
+toolbarview > .bottom-bar button.image-button,
+button.circular,
+menubutton.circular > button,
+spinbutton > button {
+  min-width: 48px;
+  padding-left: 0;
+  padding-right: 0;
+}
+
+/* a drop-down that shows only a picture (the file-type filter in the file picker): 28 + its own 10 px each side */
+dropdown > button {
+  min-width: 28px;
+}
+
+/* text buttons in a header bar keep their side padding */
+headerbar button.text-button,
+headerbar button.image-text-button,
+headerbar menubutton > button.text-button,
+headerbar menubutton > button.image-text-button {
+  min-width: 28px;
+  padding-left: 10px;
+  padding-right: 10px;
+}
+
+/* the bar grows by 8 px only: the buttons take what was empty above and below them */
+headerbar button,
+headerbar menubutton,
+headerbar splitbutton,
+headerbar entry {
+  margin-top: 3px;
+  margin-bottom: 3px;
+}
+
+/* tabs along the bottom edge of a window: edges need a little more */
+viewswitcherbar viewswitcher button {
+  min-height: 52px;
+}
+
+/* things that stand in a tight grid or inside another control stay as they are */
+button.day,
+calendar button,
+scrollbar button,
+popover.menu button.model,
+tabbar tab button,
+button.tag,
+tag > button {
+  min-height: 24px;
+  min-width: 24px;
+}
+
+/* buttons that bring their own padding above and below: the height is set so that the sum is 48 */
+button.pill,
+menubutton.pill > button,
+window.dialog.message.csd .dialog-action-area > button,
+window.messagedialog .response-area > button,
+dialog.alert .response-area > button {
+  min-height: 28px;
+}
+
+window.messagedialog.short .response-area > button,
+dialog.alert.short .response-area > button {
+  min-height: 32px;
+}
+
+button.color {
+  min-height: 38px;
+}

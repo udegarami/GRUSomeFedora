@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Switches on the video encoder/decoder of the Mi 9 SE until it is part of the boot image's device tree.
+# If the phone restarted while doing that, it isn't tried again (remove the file to try once more).
+F=/var/lib/grus/video-chip-trying
+if [ -e "$F" ]; then echo "The last try ended with a restart, not switching on the video chip. Remove $F to try again."; exit 0; fi
+[ -e /dev/video12 ] && lsmod | grep -q '^venus_dec' && { echo "already on"; exit 0; }
+mkdir -p /var/lib/grus; : > "$F"; sync "$F" /var/lib/grus
+modprobe grus_venus; sleep 6
+rm -f "$F"; lsmod | grep -q '^venus_dec' && echo "video chip is on"

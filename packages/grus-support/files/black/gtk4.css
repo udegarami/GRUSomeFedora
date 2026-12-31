@@ -1,0 +1,24 @@
+/* Real black in the dark style for all GNOME (libadwaita) apps, through the colours libadwaita offers for that. The light style stays as it is.
+   The display is an AMOLED: what is black is off. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --window-bg-color: #000;
+    --view-bg-color: #000;
+    --headerbar-bg-color: #000;
+    --headerbar-backdrop-color: #000;
+    --headerbar-shade-color: rgb(255 255 255 / 12%);
+    --headerbar-darker-shade-color: rgb(255 255 255 / 12%);
+    --sidebar-bg-color: #000;
+    --sidebar-backdrop-color: #000;
+    --sidebar-shade-color: rgb(255 255 255 / 12%);
+    --secondary-sidebar-bg-color: #000;
+    --secondary-sidebar-backdrop-color: #000;
+    --secondary-sidebar-shade-color: rgb(255 255 255 / 12%);
+    --card-bg-color: rgb(255 255 255 / 10%);
+    --card-shade-color: rgb(0 0 0 / 60%);
+    --dialog-bg-color: #161616;
+    --popover-bg-color: #1f1f1f;
+    --thumbnail-bg-color: #1a1a1a;
+    --overview-bg-color: #000;
+  }
+}

@@ -1,0 +1,56 @@
+Subject: media: i2c: build options for the IMX586, S5K3L6 and S5K3T1 drivers
+
+The drivers themselves are not part of this series: their register tables come from Xiaomi's files. See kernel/camera-sensors/README.md for how
+to generate them from the files on your own phone. Leave this patch (and the three options) out if you don't need these cameras.
+
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -826,6 +826,36 @@
+ 	  This is a V4L2 sensor driver for Samsung S5K6A3 raw
+ 	  camera sensor.
+ 
++config VIDEO_IMX586
++	tristate "Sony IMX586 sensor support"
++	select V4L2_CCI_I2C
++	help
++	  This is a V4L2 sensor driver for the Sony IMX586 camera sensor,
++	  the main camera of the Xiaomi Mi 9 SE.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called imx586.
++
++config VIDEO_S5K3L6
++	tristate "Samsung S5K3L6 sensor support"
++	select V4L2_CCI_I2C
++	help
++	  This is a V4L2 sensor driver for the Samsung S5K3L6 camera sensor,
++	  the ultrawide camera of the Xiaomi Mi 9 SE.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called s5k3l6.
++
++config VIDEO_S5K3T1
++	tristate "Samsung S5K3T1 sensor support"
++	select V4L2_CCI_I2C
++	help
++	  This is a V4L2 sensor driver for the Samsung S5K3T1 camera sensor,
++	  the front camera of the Xiaomi Mi 9 SE.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called s5k3t1.
++
+ config VIDEO_S5KJN1
+ 	tristate "Samsung S5KJN1 sensor support"
+ 	select V4L2_CCI_I2C
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -134,6 +134,9 @@
+ obj-$(CONFIG_VIDEO_S5K3M5) += s5k3m5.o
+ obj-$(CONFIG_VIDEO_S5K5BAF) += s5k5baf.o
+ obj-$(CONFIG_VIDEO_S5K6A3) += s5k6a3.o
++obj-$(CONFIG_VIDEO_IMX586) += imx586.o
++obj-$(CONFIG_VIDEO_S5K3L6) += s5k3l6.o
++obj-$(CONFIG_VIDEO_S5K3T1) += s5k3t1.o
+ obj-$(CONFIG_VIDEO_S5KJN1) += s5kjn1.o
+ obj-$(CONFIG_VIDEO_SAA6588) += saa6588.o
+ obj-$(CONFIG_VIDEO_SAA6752HS) += saa6752hs.o

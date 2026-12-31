@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Touch sizes again after Flatpak apps were installed or updated
+
+[Path]
+PathChanged=%h/.local/share/flatpak/.changed
+PathChanged=/var/lib/flatpak/.changed
+Unit=grus-touch-flatpak.service
+
+[Install]
+WantedBy=default.target

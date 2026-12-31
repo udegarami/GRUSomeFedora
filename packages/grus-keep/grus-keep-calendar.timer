@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Get Calendar ready a little after login (grus-keep)
+PartOf=gnome-session.target
+
+[Timer]
+OnActiveSec=30
+AccuracySec=5
+
+[Install]
+WantedBy=gnome-session.target

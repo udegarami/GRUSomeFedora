@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# ModemManager switches the satellite receiver in the modem on, but never tells it which of the
+# standard position messages to send. Without them no program gets a position or a satellite list.
+# Found 25 Dec 2026: the receiver sent only Qualcomm's own $PQWM1 until this was set.
+for i in $(seq 40); do
+	qmicli -p -d qrtr://0 --loc-set-nmea-types='gga|gsa|gsv|rmc|vtg' >/dev/null 2>&1 && exit 0
+	sleep 3
+done
+echo "the modem's location service did not answer" >&2
+exit 1

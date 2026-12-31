@@ -1,0 +1,20 @@
+# Back gesture: which key an app gets. One line per app: PATTERN KEY [MS]   (first match wins)
+# PATTERN is compared with the app id (* = anything). KEY is back, escape, home (= straight to the home page) or none
+# (= the gesture does nothing). MS: if nothing on the screen has changed after that many milliseconds, the app had nothing
+# to go back to and the home page comes up; 0 = never. Without MS: 300, flatpaks 450.
+# Apps that are not listed: apps of the system get the back key (closes the menu, dialog or sheet on top, or else goes back
+# one page), flatpaks get Escape, because their own copy of the GNOME library doesn't know the back key that well.
+*firefox*                              back 900
+org.gnome.Epiphany*                    back 900
+*chrom*                                back 900
+org.kde.*                              back
+# Android apps: Escape is Android's Back in the ATL builds of WhatsApp and Signal (their dialogs have the generic name)
+com.whatsapp*                          escape 1500
+org.thoughtcrime.securesms*            escape 1500
+net.newpipe.*                          escape 1500
+io.gitlab.android_translation_layer*   escape 1500
+android-translation-layer              escape 1500
+# the picture of the camera never stands still; a stray Escape would disturb programs in a terminal
+page.grus.Kamera                       home
+org.gnome.Console*                     home
+org.gnome.Ptyxis*                      home

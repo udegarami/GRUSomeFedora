@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Mi 9 SE: no code on the lock screen while at home (only if switched on in the settings)
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionPathExists=%h/.config/grus/home-unlock
+# not on the login screen
+ConditionUser=!@system
+
+[Service]
+ExecStart=/usr/libexec/grus-home-unlock
+# whatever ends this program, the code is required again
+ExecStopPost=/usr/libexec/grus-home-unlock reset
+Restart=on-failure
+RestartSec=3
+Slice=background.slice
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+enable grus-autosleep.service
+enable grus-bt-addr.service
+enable grus-clock.service
+enable grus-clock-save.timer
+enable grus-gps.service
+enable grus-lockparts.service
+enable grus-touch-css.service
+enable grus-video-chip.service
+enable grus-warm.service
+enable grus-blackbox.service
+enable q6voiced.service
+enable rmtfs.service
+enable tqftpserv.service

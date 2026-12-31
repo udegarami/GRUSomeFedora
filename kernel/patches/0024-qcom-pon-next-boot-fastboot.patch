@@ -1,0 +1,46 @@
+Subject: power: reset: qcom-pon: bring-up aid, let the next start end in fastboot
+
+A sysfs file that writes the value of "reboot bootloader" ahead of time. A test kernel that freezes then comes back in fastboot. Only for testing.
+
+--- a/drivers/power/reset/qcom-pon.c
++++ b/drivers/power/reset/qcom-pon.c
+@@ -44,6 +44,31 @@
+ 	return ret;
+ }
+ 
++/*
++ * Bring-up aid: write the same value "reboot bootloader" writes, ahead of time,
++ * so that an unexpected reset ends in fastboot. 1 sets it, 0 clears it.
++ */
++static ssize_t next_boot_fastboot_store(struct device *dev, struct device_attribute *attr,
++					const char *buf, size_t count)
++{
++	struct qcom_pon *pon = dev_get_drvdata(dev);
++	bool on;
++	int ret;
++
++	ret = kstrtobool(buf, &on);
++	if (ret)
++		return ret;
++	if (pon->reason_shift != GEN2_REASON_SHIFT)
++		return -EOPNOTSUPP;
++
++	ret = qcom_pon_reboot_mode_write(&pon->reboot_mode, on ? 2 : 0);
++	return ret < 0 ? ret : count;
++}
++static DEVICE_ATTR_WO(next_boot_fastboot);
++
++static struct attribute *qcom_pon_attrs[] = { &dev_attr_next_boot_fastboot.attr, NULL };
++ATTRIBUTE_GROUPS(qcom_pon);
++
+ static int qcom_pon_probe(struct platform_device *pdev)
+ {
+ 	struct qcom_pon *pon;
+@@ -100,6 +125,7 @@
+ 	.driver = {
+ 		.name = "qcom-pon",
+ 		.of_match_table = qcom_pon_id_table,
++		.dev_groups = qcom_pon_groups,
+ 	},
+ };
+ module_platform_driver(qcom_pon_driver);

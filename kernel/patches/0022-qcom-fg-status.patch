@@ -1,0 +1,29 @@
+Subject: power: supply: qcom_fg: fix the sign in the charging status
+
+The phone reported "Discharging" while it was charging, after a start with the cable plugged in.
+
+--- a/drivers/power/supply/qcom_fg.c
++++ b/drivers/power/supply/qcom_fg.c
+@@ -543,7 +543,8 @@
+ 	}
+ 
+ 	temp = (s16)(readval[1] << 8 | readval[0]);
+-	*val = div_s64((s64)temp * 152587, 1000);
++	/* Positive while charging, inverted to what the PMIC reports */
++	*val = -div_s64((s64)temp * 152587, 1000);
+ 
+ 	return 0;
+ }
+@@ -866,9 +867,10 @@
+ 				val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
+ 				break;
+ 			}
+-			if (temp < 0)
++			/* get_current() is positive while the battery is charging */
++			if (temp > 0)
+ 				val->intval = POWER_SUPPLY_STATUS_CHARGING;
+-			else if (temp > 0)
++			else if (temp < 0)
+ 				val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+ 			else
+ 				val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;

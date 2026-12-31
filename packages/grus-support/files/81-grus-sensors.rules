@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+# Xiaomi Mi 9 SE: accelerometer and proximity sensor also sit behind the sensor core of the audio processor.
+# iio-sensor-proxy's own rule only names the light sensor and the compass.
+SUBSYSTEM=="misc", KERNEL=="fastrpc-adsp*", ENV{IIO_SENSOR_PROXY_TYPE}+="ssc-accel ssc-proximity"
+# The sensor core delivers Android's axes (upright: +y, right edge up: +x). iio-sensor-proxy wants both the other way round,
+# otherwise the screen turns upside down.
+SUBSYSTEM=="misc", KERNEL=="fastrpc-adsp*", ENV{ACCEL_MOUNT_MATRIX}="-1, 0, 0; 0, -1, 0; 0, 0, 1"

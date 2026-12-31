@@ -1,0 +1,157 @@
+Subject: media: venus: end of stream and time stamps on firmware VE.5.0
+
+The firmware rejects the made-up addresses that mark the end of a stream, so a real buffer of 4 KB is used. The encoder derives the time stamps
+from the frame rate: GStreamer hands over frame numbers as seconds, and the files became nine times too big.
+
+--- a/drivers/media/platform/qcom/venus/core.c
++++ b/drivers/media/platform/qcom/venus/core.c
+@@ -481,6 +481,15 @@
+ 	if (ret)
+ 		goto err_unresv_iova_region;
+ 
++	/*
++	 * The firmware VIDEO.VE.5.0 of SDM670/SDM710 ignores an end of stream without a
++	 * buffer, and refuses an address which isn't mapped.
++	 */
++	if (IS_V4(core) && !dmam_alloc_coherent(dev, SZ_4K, &core->eos_addr, GFP_KERNEL)) {
++		ret = -ENOMEM;
++		goto err_unresv_iova_region;
++	}
++
+ 	dma_set_max_seg_size(dev, UINT_MAX);
+ 
+ 	INIT_LIST_HEAD(&core->instances);
+--- a/drivers/media/platform/qcom/venus/core.h
++++ b/drivers/media/platform/qcom/venus/core.h
+@@ -196,6 +196,7 @@
+  * @iova_state: a pointer to an array of dma_iova_state entries reserved for restricted IOVA region
+  */
+ struct venus_core {
++	dma_addr_t eos_addr;	/* an empty buffer which ends a stream, for HFI 4xx */
+ 	void __iomem *base;
+ 	void __iomem *vbif_base;
+ 	void __iomem *cpu_base;
+@@ -499,6 +500,8 @@
+ 	unsigned int subscriptions;
+ 	int buf_count;
+ 	struct venus_ts_metadata tss[VIDEO_MAX_FRAME];
++	u64 enc_ts_ns;		/* time stamp of the last image for the encoder */
++	u64 enc_ts_us;		/* what the firmware got for it */
+ 	unsigned long payloads[VIDEO_MAX_FRAME];
+ 	u64 fps;
+ 	struct v4l2_fract timeperframe;
+--- a/drivers/media/platform/qcom/venus/helpers.c
++++ b/drivers/media/platform/qcom/venus/helpers.c
+@@ -445,12 +445,11 @@
+ }
+ 
+ static void
+-put_ts_metadata(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
++put_ts_metadata(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf, u64 ts_us)
+ {
+ 	struct vb2_buffer *vb = &vbuf->vb2_buf;
+ 	unsigned int i;
+ 	int slot = -1;
+-	u64 ts_us = vb->timestamp;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(inst->tss); i++) {
+ 		if (!inst->tss[i].used) {
+@@ -464,10 +463,8 @@
+ 		return;
+ 	}
+ 
+-	do_div(ts_us, NSEC_PER_USEC);
+-
+ 	inst->tss[slot].used = true;
+-	inst->tss[slot].flags = vbuf->flags;
++	inst->tss[slot].flags = inst->session_type == VIDC_SESSION_TYPE_DEC ? vbuf->flags : 0;
+ 	inst->tss[slot].tc = vbuf->timecode;
+ 	inst->tss[slot].ts_us = ts_us;
+ 	inst->tss[slot].ts_ns = vb->timestamp;
+@@ -495,6 +492,25 @@
+ }
+ EXPORT_SYMBOL_GPL(venus_helper_get_ts_metadata);
+ 
++/*
++ * The rate control of the firmware counts on the time stamps, but for V4L2 they are
++ * opaque: GStreamer passes on numbers which are one second apart. That would give
++ * thirty times the bitrate. Use the distance only if it goes with the frame rate.
++ */
++static u64 enc_timestamp(struct venus_inst *inst, u64 ts_ns)
++{
++	u64 frame_ns = div_u64(NSEC_PER_SEC, max_t(u32, inst->fps, 1));
++	s64 delta = ts_ns - inst->enc_ts_ns;
++
++	if (!inst->enc_ts_us || delta < (s64)frame_ns / 4 || delta > (s64)frame_ns * 4)
++		delta = frame_ns;
++
++	inst->enc_ts_ns = ts_ns;
++	inst->enc_ts_us += max_t(u64, div_u64(delta, NSEC_PER_USEC), 1);
++
++	return inst->enc_ts_us;
++}
++
+ static int
+ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
+ {
+@@ -519,8 +535,9 @@
+ 		if (vbuf->flags & V4L2_BUF_FLAG_LAST || !fdata.filled_len)
+ 			fdata.flags |= HFI_BUFFERFLAG_EOS;
+ 
+-		if (inst->session_type == VIDC_SESSION_TYPE_DEC)
+-			put_ts_metadata(inst, vbuf);
++		if (inst->session_type == VIDC_SESSION_TYPE_ENC)
++			fdata.timestamp = enc_timestamp(inst, vb->timestamp);
++		put_ts_metadata(inst, vbuf, fdata.timestamp);
+ 
+ 		venus_pm_load_scale(inst);
+ 	} else if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+--- a/drivers/media/platform/qcom/venus/vdec.c
++++ b/drivers/media/platform/qcom/venus/vdec.c
+@@ -574,8 +574,10 @@
+ 		 * avoids misapplying this quirk and breaking VP9 decode on SC7280.
+ 		 */
+ 
+-		if ((IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 87))
+-		 || IS_V4(inst->core))
++		if (IS_V4(inst->core)) {
++			fdata.device_addr = inst->core->eos_addr;
++			fdata.alloc_len = SZ_4K;
++		} else if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 87))
+ 			fdata.device_addr = 0;
+ 		else
+ 			fdata.device_addr = 0xdeadb000;
+--- a/drivers/media/platform/qcom/venus/venc.c
++++ b/drivers/media/platform/qcom/venus/venc.c
+@@ -548,9 +548,10 @@
+ 
+ 		fdata.buffer_type = HFI_BUFFER_INPUT;
+ 		fdata.flags |= HFI_BUFFERFLAG_EOS;
+-		if (IS_V4(inst->core))
+-			fdata.device_addr = 0;
+-		else
++		if (IS_V4(inst->core)) {
++			fdata.device_addr = inst->core->eos_addr;
++			fdata.alloc_len = SZ_4K;
++		} else
+ 			fdata.device_addr = 0xdeadb000;
+ 
+ 		ret = hfi_session_process_buf(inst, &fdata);
+@@ -1269,6 +1270,9 @@
+ 
+ 	inst->sequence_cap = 0;
+ 	inst->sequence_out = 0;
++	memset(inst->tss, 0, sizeof(inst->tss));
++	inst->enc_ts_ns = 0;
++	inst->enc_ts_us = 0;
+ 
+ 	ret = venc_pm_get(inst);
+ 	if (ret)
+@@ -1375,6 +1379,7 @@
+ 		vb2_set_plane_payload(vb, 0, bytesused + data_offset);
+ 		vb->planes[0].data_offset = data_offset;
+ 		vb->timestamp = timestamp_us * NSEC_PER_USEC;
++		venus_helper_get_ts_metadata(inst, timestamp_us, vbuf);
+ 		vbuf->sequence = inst->sequence_cap++;
+ 		if ((vbuf->flags & V4L2_BUF_FLAG_LAST) &&
+ 		    inst->enc_state == VENUS_ENC_STATE_DRAIN) {

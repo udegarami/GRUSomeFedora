@@ -1,0 +1,45 @@
+Subject: qcom: accept the compatible string qcom,sdm710
+
+Xiaomi's bootloader merges its own overlay into the device tree and renames the root node to "qcom,sdm710". Every table that is looked up by the
+name of the chip has to know it. The entry for the SHM bridge matters most: without it a CPU hangs in the memory assignment of rmtfs.
+
+--- a/drivers/cpufreq/cpufreq-dt-platdev.c
++++ b/drivers/cpufreq/cpufreq-dt-platdev.c
+@@ -171,6 +171,7 @@
+ 	{ .compatible = "qcom,sc8180x", },
+ 	{ .compatible = "qcom,sc8280xp", },
+ 	{ .compatible = "qcom,sdm670", },
++	{ .compatible = "qcom,sdm710", },
+ 	{ .compatible = "qcom,sdm845", },
+ 	{ .compatible = "qcom,sdx75", },
+ 	{ .compatible = "qcom,sm6115", },
+--- a/drivers/firmware/qcom/qcom_tzmem.c
++++ b/drivers/firmware/qcom/qcom_tzmem.c
+@@ -81,6 +81,7 @@
+ 	"qcom,sc7180", /* hang in rmtfs memory assignment */
+ 	"qcom,sc8180x",
+ 	"qcom,sdm670", /* failure in GPU firmware loading */
++	"qcom,sdm710", /* same SoC family; name set by the Xiaomi dtbo */
+ 	"qcom,sdm845", /* reset in rmtfs memory assignment */
+ 	"qcom,sm7150", /* reset in rmtfs memory assignment */
+ 	"qcom,sm8150", /* reset in rmtfs memory assignment */
+--- a/drivers/soc/qcom/qcom_pd_mapper.c
++++ b/drivers/soc/qcom/qcom_pd_mapper.c
+@@ -649,6 +649,7 @@
+ 	{ .compatible = "qcom,sda660", .data = sdm660_domains, },
+ 	{ .compatible = "qcom,sdm660", .data = sdm660_domains, },
+ 	{ .compatible = "qcom,sdm670", .data = sdm670_domains, },
++	{ .compatible = "qcom,sdm710", .data = sdm670_domains, },
+ 	{ .compatible = "qcom,sdm845", .data = sdm845_domains, },
+ 	{ .compatible = "qcom,sm4250", .data = sm6115_domains, },
+ 	{ .compatible = "qcom,sm6115", .data = sm6115_domains, },
+--- a/drivers/soc/qcom/ubwc_config.c
++++ b/drivers/soc/qcom/ubwc_config.c
+@@ -145,6 +145,7 @@
+ 	{ .compatible = "qcom,sdm636", .data = &ubwc_1_0_hbb14 },
+ 	{ .compatible = "qcom,sdm660", .data = &ubwc_1_0_hbb14 },
+ 	{ .compatible = "qcom,sdm670", .data = &ubwc_2_0_hbb14, },
++	{ .compatible = "qcom,sdm710", .data = &ubwc_2_0_hbb14, },
+ 	{ .compatible = "qcom,sdm845", .data = &ubwc_2_0_hbb15, },
+ 	{ .compatible = "qcom,shikra", .data = &ubwc_0_0_hbb15, },
+ 	{ .compatible = "qcom,sm4250", .data = &ubwc_1_0_hbb14, },

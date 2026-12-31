@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Mi 9 SE: Android-like back gesture (swipe in from the left or right edge)
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+# not on the login screen
+ConditionUser=!@system
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/libexec/grus-back
+Restart=always
+RestartSec=2
+Slice=session.slice
+
+[Install]
+WantedBy=graphical-session.target

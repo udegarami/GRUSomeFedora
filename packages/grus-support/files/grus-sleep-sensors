@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# systemd sleep hook, Mi 9 SE: a program listening to the motion sensors makes the sensor processor wake up
+# about 50 times a second during sleep. Stop the sensor service for the time of the sleep.
+case "$1" in
+pre) systemctl stop iio-sensor-proxy.service ;;
+post) systemctl start --no-block iio-sensor-proxy.service ;;
+esac
+exit 0

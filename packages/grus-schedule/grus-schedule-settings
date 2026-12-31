@@ -1,0 +1,130 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""By the clock: light and dark style, night light, quiet time (a small libadwaita window; grus-schedule does the switching)
+and the times at which the shell sums up the less important notifications (Phosh's own settings, if this Phosh has them)"""
+import fnmatch, importlib.machinery, importlib.util, os, sys
+import gi
+gi.require_version('Gtk', '4.0'); gi.require_version('Adw', '1')
+from gi.repository import Adw, Gio, GLib, GObject, Gtk
+try: gi.require_version('GioUnix', '2.0'); from gi.repository import GioUnix; DesktopAppInfo = GioUnix.DesktopAppInfo
+except (ValueError, ImportError): DesktopAppInfo = Gio.DesktopAppInfo
+
+TOOL = os.environ.get('GRUS_SCHEDULE_TOOL', '/usr/bin/grus-schedule')
+loader = importlib.machinery.SourceFileLoader('grus_schedule', TOOL); tool = importlib.util.module_from_spec(importlib.util.spec_from_loader('grus_schedule', loader)); loader.exec_module(tool)
+
+
+# Apps that speak for a person or for the clock never wait (the same list as in Phosh's notify-manager.c), so they are not offered
+PEOPLE = ('sm.puri.Chatty*', 'org.gnome.Calls*', 'org.gnome.clocks*', 'org.gnome.Evolution-alarm-notify*', 'com.whatsapp*', 'org.thoughtcrime.securesms*',
+          'org.signal.Signal*', 'org.telegram.desktop*', 'io.gitlab.android_translation_layer.*', 'org.gnome.Fractal*', 'im.dino.Dino*', 'chat.delta.desktop*',
+          'im.riot.Riot*', 'org.kde.neochat*', 'org.gnome.Polari*')
+
+
+def notifiers():
+    """The apps that have sent a notification on this phone and would wait: (id, name, icon)"""
+    found = []
+    for child in Gio.Settings.new('org.gnome.desktop.notifications').get_strv('application-children'):
+        app = Gio.Settings.new_with_path('org.gnome.desktop.notifications.application', '/org/gnome/desktop/notifications/application/%s/' % child).get_string('application-id')
+        if not app or any(fnmatch.fnmatchcase(app, p) for p in PEOPLE): continue
+        try: info = DesktopAppInfo.new(app)
+        except TypeError: info = None
+        if info: found.append((app, info.get_name(), info.get_icon()))
+    return sorted(found, key=lambda a: a[1].lower())
+
+
+# Buttons a thumb can hit (48 points), digits to read at arm's length
+CSS = 'popover.grus-clock spinbutton > button { min-width: 56px; min-height: 48px; } popover.grus-clock spinbutton > text { font-size: 1.4em; min-height: 44px; }'
+
+
+class Clock(Gtk.MenuButton):
+    """A time; a tap opens hours and minutes to turn"""
+    def __init__(self, text, changed):
+        h, m = text.split(':'); self.spins = []; box = Gtk.Box(spacing=6, margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
+        for value, top, step in ((int(h), 23, 1), (int(m), 55, 5)):  # minutes in steps of five, 55 turns over to 00
+            spin = Gtk.SpinButton(adjustment=Gtk.Adjustment(value=value, lower=0, upper=top, step_increment=step, page_increment=step), numeric=True, wrap=True, orientation=Gtk.Orientation.VERTICAL, width_chars=2)
+            child = spin.get_first_child()  # the on-screen keyboard stays away: the two buttons are the way
+            while child:
+                if isinstance(child, Gtk.Text): child.set_input_hints(Gtk.InputHints.INHIBIT_OSK)
+                child = child.get_next_sibling()
+            spin.connect('output', lambda s: s.set_text('%02d' % s.get_value_as_int()) or True)
+            if self.spins: box.append(Gtk.Label(label=':'))
+            box.append(spin); self.spins.append(spin)
+        super().__init__(label=self.text(), popover=Gtk.Popover(child=box, css_classes=['grus-clock']), valign=Gtk.Align.CENTER, css_classes=['numeric'])
+        for spin in self.spins: spin.connect('value-changed', lambda s: (self.set_label(self.text()), changed()))
+
+    def text(self): return '%02d:%02d' % tuple(s.get_value_as_int() for s in self.spins)
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title='By the clock', default_width=360, default_height=640)
+        css = Gtk.CssProvider(); css.load_from_string(CSS); Gtk.StyleContext.add_provider_for_display(self.get_display(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.config = tool.load(); self.pending = 0; self.clocks = {}; self.switches = {}
+        self.toasts = Adw.ToastOverlay(); view = Adw.ToolbarView(); view.add_top_bar(Adw.HeaderBar()); view.set_content(self.toasts); self.set_content(view)
+        page = Adw.PreferencesPage(); self.toasts.set_child(page)
+        group = Adw.PreferencesGroup(title='Style', description='Light is easier to read in daylight, dark is easier on the eyes and the battery at night.'); page.add(group)
+        self.style = Adw.ComboRow(title='Apps and menus', subtitle='Adaptive: light by day, dark in the evening', model=Gtk.StringList.new(['Adaptive', 'Light', 'Dark']), selected=tool.STYLES.index(tool.style(self.config)))
+        self.style.connect('notify::selected', self.changed); group.add(self.style)
+        self.night = Adw.SwitchRow(title='Night light', subtitle='Warmer colours in the same hours', active=self.config['dark'].getboolean('night')); self.night.connect('notify::active', self.changed); group.add(self.night)
+        self.hours = []
+        for key, name in (('from', 'Evening begins'), ('to', 'Morning begins')):
+            clock = Clock(self.config['dark'][key], self.changed); line = Adw.ActionRow(title=name); line.add_suffix(clock); group.add(line); self.clocks['dark', key] = clock; self.hours.append(line)
+        self.sense()
+        group = Adw.PreferencesGroup(title='Quiet time', description='No sounds and no pop-up messages.'); page.add(group); part = 'quiet'
+        row = Adw.SwitchRow(title='By the clock', active=self.config[part].getboolean('on')); row.connect('notify::active', self.changed); group.add(row); self.switches[part] = row
+        for key, name in (('from', 'From'), ('to', 'Until')):
+            clock = Clock(self.config[part][key], self.changed); line = Adw.ActionRow(title=name); line.add_suffix(clock); group.add(line); self.clocks[part, key] = clock
+            row.bind_property('active', line, 'sensitive', GObject.BindingFlags.SYNC_CREATE)
+        self.vibrate = Adw.SwitchRow(title='Still vibrate', subtitle='For calls and messages', active=self.config[part].getboolean('vibrate')); self.vibrate.connect('notify::active', self.changed)
+        row.bind_property('active', self.vibrate, 'sensitive', GObject.BindingFlags.SYNC_CREATE); group.add(self.vibrate)
+        schema = Gio.SettingsSchemaSource.get_default().lookup('sm.puri.phosh.notifications', True)
+        if schema and schema.has_key('batch'):
+            self.batch = Gio.Settings.new('sm.puri.phosh.notifications'); times = (self.batch.get_strv('batch-times') + ['08:00', '13:00', '19:00'])[:3]
+            group = Adw.PreferencesGroup(title='Notifications at set times', description='What is neither urgent nor from a person arrives without sound or pop-up and is summed up at these times. '
+                                         'Messages, calls and alarms still come at once, and so does the app you are using.'); page.add(group)
+            row = Adw.SwitchRow(title='Collect the less important ones'); self.batch.bind('batch', row, 'active', Gio.SettingsBindFlags.DEFAULT); group.add(row); self.batch_clocks = []
+            for text, name in zip(times, ('Morning', 'Midday', 'Evening')):
+                try: clock = Clock(text, self.batch_changed)
+                except ValueError: clock = Clock('12:00', self.batch_changed)
+                line = Adw.ActionRow(title=name); line.add_suffix(clock); group.add(line); self.batch_clocks.append(clock)
+                row.bind_property('active', line, 'sensitive', GObject.BindingFlags.SYNC_CREATE)
+            apps = notifiers()
+            if apps:
+                more = Adw.ExpanderRow(title='Always at once', subtitle='Apps that should never wait'); group.add(more); row.bind_property('active', more, 'sensitive', GObject.BindingFlags.SYNC_CREATE)
+                for app, name, icon in apps:
+                    line = Adw.SwitchRow(title=GLib.markup_escape_text(name), active=app in self.batch.get_strv('batch-at-once')); line.add_prefix(Gtk.Image(gicon=icon, pixel_size=32))
+                    line.connect('notify::active', self.at_once_changed, app); more.add_row(line)
+
+    def at_once_changed(self, line, _, app):
+        """Only this app's own entry comes and goes; what else is in the list (patterns set by hand) stays"""
+        apps = [a for a in self.batch.get_strv('batch-at-once') if a != app]
+        self.batch.set_strv('batch-at-once', apps + [app] if line.get_active() else apps)
+
+    def batch_changed(self):
+        if len(self.batch_clocks) == 3: self.batch.set_strv('batch-times', [c.text() for c in self.batch_clocks])
+
+    def sense(self):
+        """The hours matter only when something follows them"""
+        for line in self.hours: line.set_sensitive(self.style.get_selected() == 0 or self.night.get_active())
+
+    def changed(self, *_):
+        """Write it down a moment after the last change, so turning a wheel doesn't start the tools at every step"""
+        self.sense()
+        if self.pending: GLib.source_remove(self.pending)
+        self.pending = GLib.timeout_add(700, self.store)
+
+    def store(self):
+        self.pending = 0
+        self.config['dark']['style'] = tool.STYLES[self.style.get_selected()]; self.config['dark']['night'] = 'true' if self.night.get_active() else 'false'
+        self.config['quiet']['on'] = 'true' if self.switches['quiet'].get_active() else 'false'
+        for part in ('dark', 'quiet'):
+            for key in ('from', 'to'): self.config[part][key] = self.clocks[part, key].text()
+        self.config['quiet']['vibrate'] = 'true' if self.vibrate.get_active() else 'false'
+        try: tool.save(self.config); tool.timers(self.config); did = tool.apply(self.config)
+        except Exception as e: self.toasts.add_toast(Adw.Toast(title='That failed: %s' % e)); return False
+        if did: self.toasts.add_toast(Adw.Toast(title=', '.join(did).capitalize(), timeout=2))
+        return False
+
+
+app = Adw.Application(application_id='page.grus.Schedule')
+app.connect('activate', lambda a: (a.get_active_window() or Window(a)).present())
+sys.exit(app.run(sys.argv))

@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# systemd sleep hook, Mi 9 SE: must run before NetworkManager hears of the wake-up, see grus-wowlan
+[ "$1" = post ] && /usr/libexec/grus-wowlan off
+exit 0

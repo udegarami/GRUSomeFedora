@@ -1,0 +1,249 @@
+--- a/src/adw-dialog-host.c
++++ b/src/adw-dialog-host.c
+@@ -11,8 +11,13 @@
+ #include "adw-dialog-host-private.h"
+ 
+ #include "adw-bin.h"
++#include "adw-bottom-sheet.h"
+ #include "adw-dialog-private.h"
+ #include "adw-gtkbuilder-utils-private.h"
++#include "adw-leaflet.h"
++#include "adw-navigation-view.h"
++#include "adw-overlay-split-view.h"
++#include "adw-tab-overview.h"
+ #include "adw-widget-utils-private.h"
+ 
+ struct _AdwDialogHost
+@@ -30,6 +35,8 @@
+   GtkWidget *last_focus;
+ 
+   GtkWidget *proxy;
++
++  GtkEventController *back_controller;
+ };
+ 
+ static void adw_dialog_host_buildable_init (GtkBuildableIface *iface);
+@@ -263,6 +270,127 @@
+     gtk_widget_unparent (GTK_WIDGET (dialog));
+ }
+ 
++/*
++ * Phones: the back key, usually sent by a back gesture, means "close what is on
++ * top, or else go back one page" for the window as a whole. The key bindings of
++ * the individual widgets only work while the focus is inside of them, and after
++ * touching something that can't be focused there's no focus at all.
++ */
++static gboolean
++go_back (GtkWidget *widget)
++{
++  GtkWidget *child;
++
++  if (!gtk_widget_get_mapped (widget))
++    return FALSE;
++
++  if (ADW_IS_DIALOG_HOST (widget)) {
++    AdwDialog *dialog = adw_dialog_host_get_visible_dialog (ADW_DIALOG_HOST (widget));
++
++    if (dialog) {
++      if (!go_back (GTK_WIDGET (dialog)))
++        adw_dialog_close (dialog);
++
++      /* Never touch anything behind a dialog, even if it can't be closed */
++      return TRUE;
++    }
++  }
++
++  if (ADW_IS_BOTTOM_SHEET (widget) &&
++      adw_bottom_sheet_get_open (ADW_BOTTOM_SHEET (widget))) {
++    AdwBottomSheet *sheet = ADW_BOTTOM_SHEET (widget);
++    GtkWidget *content = adw_bottom_sheet_get_sheet (sheet);
++
++    if (content && go_back (content))
++      return TRUE;
++
++    if (adw_bottom_sheet_get_can_close (sheet)) {
++      adw_bottom_sheet_set_open (sheet, FALSE);
++      return TRUE;
++    }
++
++    if (adw_bottom_sheet_get_modal (sheet))
++      return TRUE;
++  }
++
++  /* Children which are drawn last are on top */
++  for (child = gtk_widget_get_last_child (widget);
++       child;
++       child = gtk_widget_get_prev_sibling (child)) {
++    if (go_back (child))
++      return TRUE;
++  }
++
++  if (GTK_IS_POPOVER (widget) && gtk_popover_get_autohide (GTK_POPOVER (widget))) {
++    gtk_popover_popdown (GTK_POPOVER (widget));
++    return TRUE;
++  }
++
++  if (GTK_IS_SEARCH_BAR (widget) &&
++      gtk_search_bar_get_search_mode (GTK_SEARCH_BAR (widget))) {
++    gtk_search_bar_set_search_mode (GTK_SEARCH_BAR (widget), FALSE);
++    return !gtk_search_bar_get_search_mode (GTK_SEARCH_BAR (widget));
++  }
++
++  if (ADW_IS_TAB_OVERVIEW (widget) &&
++      adw_tab_overview_get_open (ADW_TAB_OVERVIEW (widget))) {
++    adw_tab_overview_set_open (ADW_TAB_OVERVIEW (widget), FALSE);
++    return TRUE;
++  }
++
++  if (ADW_IS_OVERLAY_SPLIT_VIEW (widget) &&
++      adw_overlay_split_view_get_collapsed (ADW_OVERLAY_SPLIT_VIEW (widget)) &&
++      adw_overlay_split_view_get_show_sidebar (ADW_OVERLAY_SPLIT_VIEW (widget))) {
++    adw_overlay_split_view_set_show_sidebar (ADW_OVERLAY_SPLIT_VIEW (widget), FALSE);
++    return TRUE;
++  }
++
++  if (ADW_IS_NAVIGATION_VIEW (widget)) {
++    AdwNavigationView *view = ADW_NAVIGATION_VIEW (widget);
++    AdwNavigationPage *page = adw_navigation_view_get_visible_page (view);
++
++    if (page) {
++      if (!adw_navigation_page_get_can_pop (page))
++        return adw_navigation_view_get_previous_page (view, page) != NULL;
++
++      return adw_navigation_view_pop (view);
++    }
++  }
++
++  G_GNUC_BEGIN_IGNORE_DEPRECATIONS
++  if (ADW_IS_LEAFLET (widget) && adw_leaflet_get_folded (ADW_LEAFLET (widget)))
++    return adw_leaflet_navigate (ADW_LEAFLET (widget), ADW_NAVIGATION_DIRECTION_BACK);
++  G_GNUC_END_IGNORE_DEPRECATIONS
++
++  return FALSE;
++}
++
++static gboolean
++back_key_pressed_cb (AdwDialogHost   *self,
++                     guint            keyval,
++                     guint            keycode,
++                     GdkModifierType  state)
++{
++  GtkRoot *root;
++
++  if (keyval != GDK_KEY_Back || (state & gtk_accelerator_get_default_mod_mask ()) != 0)
++    return GDK_EVENT_PROPAGATE;
++
++  if (go_back (GTK_WIDGET (self)))
++    return GDK_EVENT_STOP;
++
++  /* Dialogs which are windows of their own */
++  root = gtk_widget_get_root (GTK_WIDGET (self));
++  if (GTK_IS_WINDOW (root) &&
++      gtk_window_get_transient_for (GTK_WINDOW (root)) &&
++      gtk_window_get_deletable (GTK_WINDOW (root))) {
++    gtk_window_close (GTK_WINDOW (root));
++    return GDK_EVENT_STOP;
++  }
++
++  return GDK_EVENT_PROPAGATE;
++}
++
+ static void
+ adw_dialog_host_root (GtkWidget *widget)
+ {
+@@ -275,6 +403,12 @@
+ 
+   g_signal_connect_swapped (root, "close-request",
+                             G_CALLBACK (close_request_cb), self);
++
++  self->back_controller = gtk_event_controller_key_new ();
++  gtk_event_controller_set_propagation_phase (self->back_controller, GTK_PHASE_CAPTURE);
++  g_signal_connect_swapped (self->back_controller, "key-pressed",
++                            G_CALLBACK (back_key_pressed_cb), self);
++  gtk_widget_add_controller (GTK_WIDGET (root), self->back_controller);
+ }
+ 
+ static void
+@@ -285,6 +419,9 @@
+ 
+   g_signal_handlers_disconnect_by_func (root, close_request_cb, self);
+ 
++  gtk_widget_remove_controller (GTK_WIDGET (root), self->back_controller);
++  self->back_controller = NULL;
++
+   GTK_WIDGET_CLASS (adw_dialog_host_parent_class)->unroot (widget);
+ }
+ 
+--- a/src/adw-main.c
++++ b/src/adw-main.c
+@@ -60,6 +60,62 @@
+     g_warning ("Invalid value for ADW_DEBUG_ADAPTIVE_PREVIEW: %s (Expected 0 or 1)", env);
+ }
+ 
++/*
++ * Phones, part 1: the back key closes menus and other popovers. An open popover
++ * has a grab, so the handler in AdwDialogHost never gets to see the key then.
++ */
++static gboolean
++popover_back_cb (GtkWidget *widget,
++                 GVariant  *args,
++                 gpointer   user_data)
++{
++  if (!gtk_popover_get_autohide (GTK_POPOVER (widget)))
++    return GDK_EVENT_PROPAGATE;
++
++  gtk_popover_popdown (GTK_POPOVER (widget));
++
++  return GDK_EVENT_STOP;
++}
++
++/*
++ * Phones, part 2: "type to search" keeps the input method enabled for the whole
++ * window since GTK 4.24, so the on-screen keyboard opens together with every app
++ * which has a search bar. There's no keyboard to type on before that anyway.
++ */
++static void (* text_set_property) (GObject      *object,
++                                   guint         prop_id,
++                                   const GValue *value,
++                                   GParamSpec   *pspec);
++
++static void
++text_set_property_cb (GObject      *object,
++                      guint         prop_id,
++                      const GValue *value,
++                      GParamSpec   *pspec)
++{
++  if (!g_strcmp0 (pspec->name, "input-interceptor") && g_value_get_object (value))
++    return;
++
++  text_set_property (object, prop_id, value, pspec);
++}
++
++static void
++init_phone (void)
++{
++  GtkWidgetClass *popover_class = g_type_class_ref (GTK_TYPE_POPOVER);
++  GtkWidgetClass *menu_class = g_type_class_peek (GTK_TYPE_POPOVER_MENU);
++  GObjectClass *text_class = g_type_class_ref (GTK_TYPE_TEXT);
++
++  gtk_widget_class_add_binding (popover_class, GDK_KEY_Back, 0, popover_back_cb, NULL);
++
++  /* Derived classes get a copy of the bindings when they're initialized */
++  if (menu_class)
++    gtk_widget_class_add_binding (menu_class, GDK_KEY_Back, 0, popover_back_cb, NULL);
++
++  text_set_property = text_class->set_property;
++  text_class->set_property = text_set_property_cb;
++}
++
+ /**
+  * adw_init:
+  *
+@@ -105,6 +161,7 @@
+   }
+ 
+   init_debug ();
++  init_phone ();
+ 
+   adw_initialized = TRUE;
+ }

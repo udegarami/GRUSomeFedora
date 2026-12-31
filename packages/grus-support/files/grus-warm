@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Reads what every GNOME app touches at its start (list: /usr/share/grus/warm.list, made with strace from real app
+# starts) into memory once, so the first start of an app after a restart is nearly as quick as a later one.
+# The memory is file cache: the kernel takes it back whenever something else needs it. Lowest priority.
+L=${1:-/usr/share/grus/warm.list}
+[ -r "$L" ] || exit 0
+while read -r f; do
+	if [ -d "$f" ]; then ls -f "$f" > /dev/null 2>&1
+	elif [ -f "$f" ]; then cat "$f" > /dev/null 2>&1
+	fi
+done < "$L"
+exit 0

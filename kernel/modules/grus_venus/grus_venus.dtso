@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Mi 9 SE: switch on the video encoder and decoder, with the firmware signed for this phone (from its modem partition) */
+/dts-v1/;
+/plugin/;
+/ {
+	fragment@0 {
+		target-path = "/soc@0/video-codec@aa00000";
+		__overlay__ {
+			firmware-name = "qcom/sdm710/grus/venus.mdt";
+			status = "okay";
+		};
+	};
+};

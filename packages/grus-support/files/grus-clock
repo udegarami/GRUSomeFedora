@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Mi 9 SE: the PMIC clock only counts seconds since it first got power and cannot be set, so after a restart the
+# system time is wrong until the network delivers it. Remember "real time minus PMIC clock" on disk and apply it at boot.
+#   grus-clock restore   early at boot      grus-clock save   when the time is known to be right (hourly, at shutdown)
+F=/var/lib/grus/rtc-offset; R=/sys/class/rtc/rtc0/since_epoch
+rtc=$(cat $R 2>/dev/null) || exit 0
+case "$1" in
+restore)
+  off=$(cat $F 2>/dev/null) || exit 0
+  case "$off" in ''|*[!0-9]*) exit 0;; esac
+  t=$((rtc + off)); now=$(date +%s)
+  # only ever move forward: never behind what the system already believes
+  [ "$t" -gt "$now" ] && date -s "@$t" >/dev/null && echo "grus-clock: time restored from the PMIC clock: $(date)" ;;
+save)
+  [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ] || exit 0
+  mkdir -p /var/lib/grus; off=$(( $(date +%s) - rtc ))
+  [ "$off" -gt 1700000000 ] && echo "$off" > $F.new && mv $F.new $F ;;
+esac
+exit 0

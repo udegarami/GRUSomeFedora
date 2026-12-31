@@ -1,0 +1,492 @@
+--- a/panels/meson.build
++++ b/panels/meson.build
+@@ -13,6 +13,7 @@
+   'multitasking',
+   'notifications',
+   'online-accounts',
++  'phone',
+   'power',
+   'printers',
+   'privacy',
+--- a/panels/phone/cc-phone-panel.c
++++ b/panels/phone/cc-phone-panel.c
+@@ -0,0 +1,364 @@
++/* cc-phone-panel.c
++ *
++ * The settings of a phone shell (Phosh) inside GNOME Settings, so that there is one place for
++ * settings. The panel exists only in a phone session; on a desktop nothing changes.
++ *
++ * The pages themselves are the shell's: its settings program offers them as a module
++ * (PHONE_PANELS_MODULE) and each row shows its page inside this window. A page the module
++ * doesn't offer, or all of them when there is no module, opens in the shell's settings program
++ * instead. Apps that carry the category X-Phone-Settings in their desktop file are listed as well.
++ *
++ * A page can be asked for by name, with options for it after the name:
++ * gnome-control-center phone overview hidden-apps
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include <config.h>
++
++#include <gio/gdesktopappinfo.h>
++#include <glib/gi18n.h>
++#include <gmodule.h>
++
++#include "cc-phone-panel.h"
++#include "shell/cc-application.h"
++
++#define SHELL_SETTINGS "phosh-mobile-settings"
++#define APP_CATEGORY "X-Phone-Settings"
++
++struct _CcPhonePanel
++{
++    CcPanel parent_instance;
++
++    char     *asked_page;    /* from the parameters, shown once the panel is in the window */
++    GVariant *asked_options;
++    guint     asked_id;
++};
++
++enum
++{
++    PROP_0,
++    PROP_PARAMETERS
++};
++
++typedef GtkWidget *(*NewPageFunc) (const char *name);
++typedef gboolean (*PageOptionsFunc) (GtkWidget *page, GVariant *options);
++
++static PageOptionsFunc page_options = NULL;
++
++/* The shell's pages as widgets. NULL: the module isn't there. */
++static NewPageFunc
++get_new_page_func (void)
++{
++    static gsize loaded = FALSE;
++    static NewPageFunc new_page = NULL;
++
++    if (g_once_init_enter (&loaded)) {
++        const char *path = g_getenv ("PHONE_PANELS_MODULE") ?: PHONE_PANELS_MODULE;
++        g_autoptr(GError) error = NULL;
++        GModule *module = g_module_open_full (path, G_MODULE_BIND_LAZY, &error);
++        gpointer symbol = NULL;
++
++        /* The module stays loaded: it registers types */
++        if (module == NULL)
++            g_debug ("No module with the shell's settings pages: %s", error->message);
++        else if (g_module_symbol (module, "ms_embed_new_panel", &symbol))
++            new_page = symbol;
++        else
++            g_warning ("%s lacks ms_embed_new_panel", path);
++
++        if (new_page && g_module_symbol (module, "ms_embed_panel_handle_options", &symbol))
++            page_options = symbol;
++
++        g_once_init_leave (&loaded, TRUE);
++    }
++
++    return new_page;
++}
++
++G_DEFINE_TYPE (CcPhonePanel, cc_phone_panel, CC_TYPE_PANEL)
++
++typedef struct
++{
++    const char *group; /* NULL: same group as the row before */
++    const char *title;
++    const char *subtitle;
++    const char *icon;
++    const char *page;  /* of the shell's settings program */
++} Page;
++
++static const Page pages[] = {
++    { N_("Home and Lock Screen"), N_("Home"), N_("App list, favourites and search"), "view-app-grid-symbolic", "overview" },
++    { NULL, N_("Top Bar and Quick Settings"), N_("What the bar shows and which switches the panel has"), "open-menu-symbolic", "topbar" },
++    { NULL, N_("Lock Screen"), N_("Code, notifications and what the lock screen shows"), "system-lock-screen-symbolic", "lockscreen" },
++    { N_("Typing and Feedback"), N_("On-Screen Keyboard"), N_("Layouts, word completion and shortcuts"), "input-keyboard-symbolic", "osk" },
++    { NULL, N_("Sounds and Vibration"), N_("How the phone answers touches, calls and messages"), "audio-volume-high-symbolic", "feedback" },
++    { N_("Screen and Apps"), N_("App Scaling"), N_("Fit apps that were not made for a small screen"), "view-fullscreen-symbolic", "compositor" },
++    { NULL, N_("External Screens"), N_("What happens when a screen or dock is plugged in"), "video-display-symbolic", "convergence" },
++    { N_("Device"), N_("Sensors"), N_("Automatic brightness, rotation and proximity"), "find-location-symbolic", "sensors" },
++    { NULL, N_("Emergency Alerts"), N_("Public warnings sent by the mobile network"), "dialog-warning-symbolic", "alerts" },
++    { NULL, N_("Experimental Features"), N_("Things the shell is still trying out"), "applications-science-symbolic", "features" },
++};
++
++static void
++launch (GtkWidget *widget, GAppInfo *info)
++{
++    GdkDisplay *display = gtk_widget_get_display (widget);
++    g_autoptr(GdkAppLaunchContext) context = gdk_display_get_app_launch_context (display);
++    g_autoptr(GError) error = NULL;
++
++    if (!g_app_info_launch (info, NULL, G_APP_LAUNCH_CONTEXT (context), &error))
++        g_warning ("Failed to open %s: %s", g_app_info_get_name (info), error->message);
++}
++
++/* The page inside this window. FALSE: it has to open in the shell's own program. */
++static gboolean
++show_page (CcPhonePanel *self, const Page *page, GVariant *options)
++{
++    NewPageFunc new_page = get_new_page_func ();
++    GtkWidget *content = new_page ? new_page (page->page) : NULL;
++    GtkWidget *view;
++    AdwNavigationPage *subpage;
++
++    if (content == NULL)
++        return FALSE;
++
++    view = adw_toolbar_view_new ();
++    adw_toolbar_view_add_top_bar (ADW_TOOLBAR_VIEW (view), adw_header_bar_new ());
++    adw_toolbar_view_set_content (ADW_TOOLBAR_VIEW (view), content);
++    subpage = adw_navigation_page_new (view, _(page->title));
++    cc_panel_push_subpage (CC_PANEL (self), subpage);
++
++    if (options && g_variant_n_children (options) > 0 && page_options)
++        page_options (content, options);
++
++    return TRUE;
++}
++
++/* The page in the shell's own program */
++static void
++launch_page (GtkWidget *widget, const Page *page)
++{
++    g_autofree char *command = g_strdup_printf ("%s %s", SHELL_SETTINGS, page->page);
++    g_autoptr(GAppInfo) info = NULL;
++    g_autoptr(GError) error = NULL;
++
++    info = g_app_info_create_from_commandline (command, _(page->title), G_APP_INFO_CREATE_SUPPORTS_STARTUP_NOTIFICATION, &error);
++    if (info == NULL) {
++        g_warning ("Failed to open the page %s: %s", page->page, error->message);
++        return;
++    }
++    launch (widget, info);
++}
++
++static gboolean
++show_asked_page (gpointer user_data)
++{
++    CcPhonePanel *self = user_data;
++    g_autofree char *name = g_steal_pointer (&self->asked_page);
++    g_autoptr(GVariant) options = g_steal_pointer (&self->asked_options);
++
++    self->asked_id = 0;
++    for (gsize i = 0; name && i < G_N_ELEMENTS (pages); i++) {
++        if (g_str_equal (pages[i].page, name)) {
++            if (!show_page (self, &pages[i], options))
++                launch_page (GTK_WIDGET (self), &pages[i]);
++            return G_SOURCE_REMOVE;
++        }
++    }
++    if (name)
++        g_warning ("No page '%s' in the phone panel", name);
++
++    return G_SOURCE_REMOVE;
++}
++
++static void
++on_page_row_activated (AdwActionRow *row, gpointer user_data)
++{
++    const Page *page = user_data;
++    GtkWidget *panel = gtk_widget_get_ancestor (GTK_WIDGET (row), CC_TYPE_PHONE_PANEL);
++
++    if (panel && show_page (CC_PHONE_PANEL (panel), page, NULL))
++        return;
++
++    launch_page (GTK_WIDGET (row), page);
++}
++
++static void
++on_app_row_activated (AdwActionRow *row, gpointer user_data)
++{
++    launch (GTK_WIDGET (row), G_APP_INFO (user_data));
++}
++
++static GtkWidget *
++row_new (const char *title, const char *subtitle, GIcon *icon, const char *icon_name)
++{
++    GtkWidget *row = adw_action_row_new ();
++    GtkWidget *image = icon ? gtk_image_new_from_gicon (icon) : gtk_image_new_from_icon_name (icon_name);
++
++    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (row), title);
++    if (subtitle)
++        adw_action_row_set_subtitle (ADW_ACTION_ROW (row), subtitle);
++    gtk_list_box_row_set_activatable (GTK_LIST_BOX_ROW (row), TRUE);
++    adw_action_row_add_prefix (ADW_ACTION_ROW (row), image);
++    adw_action_row_add_suffix (ADW_ACTION_ROW (row), gtk_image_new_from_icon_name ("go-next-symbolic"));
++
++    return row;
++}
++
++static int
++compare_apps (gconstpointer a, gconstpointer b)
++{
++    return g_utf8_collate (g_app_info_get_name (G_APP_INFO (a)), g_app_info_get_name (G_APP_INFO (b)));
++}
++
++/* Apps that say they are settings of the phone */
++static GList *
++find_apps (void)
++{
++    GList *all = g_app_info_get_all ();
++    GList *found = NULL;
++
++    for (GList *l = all; l; l = l->next) {
++        const char *categories;
++        g_auto(GStrv) split = NULL;
++
++        if (!G_IS_DESKTOP_APP_INFO (l->data))
++            continue;
++
++        categories = g_desktop_app_info_get_categories (G_DESKTOP_APP_INFO (l->data));
++        if (categories == NULL)
++            continue;
++
++        split = g_strsplit (categories, ";", -1);
++        if (g_strv_contains ((const char *const *) split, APP_CATEGORY))
++            found = g_list_insert_sorted (found, g_object_ref (l->data), compare_apps);
++    }
++    g_list_free_full (all, g_object_unref);
++
++    return found;
++}
++
++/* The parameters: the name of a page, then options for that page. The page shows a moment later,
++ * when the panel itself is in the window. */
++static void
++cc_phone_panel_set_property (GObject *object, guint property_id, const GValue *value, GParamSpec *pspec)
++{
++    CcPhonePanel *self = CC_PHONE_PANEL (object);
++
++    switch (property_id) {
++    case PROP_PARAMETERS: {
++        GVariant *parameters = g_value_get_variant (value);
++        g_autoptr(GVariant) first = NULL;
++        GVariantBuilder options;
++
++        if (parameters == NULL || g_variant_n_children (parameters) == 0)
++            return;
++
++        g_variant_get_child (parameters, 0, "v", &first);
++        if (!g_variant_is_of_type (first, G_VARIANT_TYPE_STRING)) {
++            g_warning ("Wrong type for the page's name, expected 's' but got '%s'", g_variant_get_type_string (first));
++            return;
++        }
++
++        g_variant_builder_init (&options, G_VARIANT_TYPE ("av"));
++        for (gsize i = 1; i < g_variant_n_children (parameters); i++) {
++            g_autoptr(GVariant) option = NULL;
++
++            g_variant_get_child (parameters, i, "v", &option);
++            g_variant_builder_add (&options, "v", option);
++        }
++
++        g_set_str (&self->asked_page, g_variant_get_string (first, NULL));
++        g_clear_pointer (&self->asked_options, g_variant_unref);
++        self->asked_options = g_variant_ref_sink (g_variant_builder_end (&options));
++        if (self->asked_id == 0)
++            self->asked_id = g_idle_add (show_asked_page, self);
++        return;
++    }
++    }
++
++    G_OBJECT_WARN_INVALID_PROPERTY_ID (object, property_id, pspec);
++}
++
++static void
++cc_phone_panel_finalize (GObject *object)
++{
++    CcPhonePanel *self = CC_PHONE_PANEL (object);
++
++    g_clear_handle_id (&self->asked_id, g_source_remove);
++    g_clear_pointer (&self->asked_page, g_free);
++    g_clear_pointer (&self->asked_options, g_variant_unref);
++
++    G_OBJECT_CLASS (cc_phone_panel_parent_class)->finalize (object);
++}
++
++static void
++cc_phone_panel_class_init (CcPhonePanelClass *klass)
++{
++    GObjectClass *object_class = G_OBJECT_CLASS (klass);
++
++    object_class->set_property = cc_phone_panel_set_property;
++    object_class->finalize = cc_phone_panel_finalize;
++
++    g_object_class_override_property (object_class, PROP_PARAMETERS, "parameters");
++}
++
++static void
++cc_phone_panel_init (CcPhonePanel *self)
++{
++    GtkWidget *view = adw_toolbar_view_new ();
++    GtkWidget *content = adw_preferences_page_new ();
++    GtkWidget *group = NULL;
++    g_autofree char *program = g_find_program_in_path (SHELL_SETTINGS);
++    GList *apps = find_apps ();
++
++    adw_toolbar_view_add_top_bar (ADW_TOOLBAR_VIEW (view), adw_header_bar_new ());
++    adw_toolbar_view_set_content (ADW_TOOLBAR_VIEW (view), content);
++    adw_navigation_page_set_child (ADW_NAVIGATION_PAGE (self), view);
++
++    for (gsize i = 0; (program || get_new_page_func ()) && i < G_N_ELEMENTS (pages); i++) {
++        GtkWidget *row;
++
++        if (pages[i].group) {
++            group = adw_preferences_group_new ();
++            adw_preferences_group_set_title (ADW_PREFERENCES_GROUP (group), _(pages[i].group));
++            adw_preferences_page_add (ADW_PREFERENCES_PAGE (content), ADW_PREFERENCES_GROUP (group));
++        }
++        row = row_new (_(pages[i].title), _(pages[i].subtitle), NULL, pages[i].icon);
++        g_signal_connect (row, "activated", G_CALLBACK (on_page_row_activated), (gpointer) &pages[i]);
++        adw_preferences_group_add (ADW_PREFERENCES_GROUP (group), row);
++    }
++
++    if (apps) {
++        group = adw_preferences_group_new ();
++        adw_preferences_group_set_title (ADW_PREFERENCES_GROUP (group), _("More"));
++        adw_preferences_page_add (ADW_PREFERENCES_PAGE (content), ADW_PREFERENCES_GROUP (group));
++        for (GList *l = apps; l; l = l->next) {
++            GAppInfo *info = l->data;
++            GtkWidget *row = row_new (g_app_info_get_name (info), g_app_info_get_description (info),
++                                      g_app_info_get_icon (info), "applications-system-symbolic");
++
++            g_signal_connect_data (row, "activated", G_CALLBACK (on_app_row_activated),
++                                   g_object_ref (info), (GClosureNotify) g_object_unref, 0);
++            adw_preferences_group_add (ADW_PREFERENCES_GROUP (group), row);
++        }
++        g_list_free_full (apps, g_object_unref);
++    }
++}
++
++/* A phone session names its shell in XDG_CURRENT_DESKTOP ("Phosh:GNOME"). Anywhere else the
++ * panel does not exist, and on a phone the panel for desktop habits (hot corner, workspaces) goes. */
++void
++cc_phone_panel_static_init_func (void)
++{
++    CcApplication *application = CC_APPLICATION (g_application_get_default ());
++    const char *desktop = g_getenv ("XDG_CURRENT_DESKTOP");
++    g_auto(GStrv) names = g_strsplit (desktop ?: "", ":", -1);
++    gboolean phone = g_strv_contains ((const char *const *) names, "Phosh");
++
++    if (phone)
++        cc_shell_model_set_panel_visibility (cc_application_get_model (application), "multitasking", CC_PANEL_HIDDEN);
++    else
++        cc_shell_model_set_panel_visibility (cc_application_get_model (application), "phone", CC_PANEL_HIDDEN);
++}
+--- a/panels/phone/cc-phone-panel.h
++++ b/panels/phone/cc-phone-panel.h
+@@ -0,0 +1,19 @@
++/* cc-phone-panel.h
++ *
++ * The settings of a phone shell (Phosh) inside GNOME Settings. Only shown on a phone.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include <shell/cc-panel.h>
++
++G_BEGIN_DECLS
++
++#define CC_TYPE_PHONE_PANEL (cc_phone_panel_get_type ())
++G_DECLARE_FINAL_TYPE (CcPhonePanel, cc_phone_panel, CC, PHONE_PANEL, CcPanel);
++
++void cc_phone_panel_static_init_func (void);
++
++G_END_DECLS
+--- a/panels/phone/gnome-phone-panel.desktop.in
++++ b/panels/phone/gnome-phone-panel.desktop.in
+@@ -0,0 +1,14 @@
++[Desktop Entry]
++Name=Phone
++Comment=Home page, lock screen, keyboard and other settings of the phone
++Exec=gnome-control-center phone
++# Translators: Do NOT translate or transliterate this text (this is an icon file name)!
++Icon=phone-symbolic
++Terminal=false
++Type=Application
++NoDisplay=true
++StartupNotify=true
++Categories=GNOME;GTK;Settings;DesktopSettings;X-GNOME-Settings-Panel;X-GNOME-PersonalizationSettings;
++OnlyShowIn=GNOME;
++# Translators: Search terms to find the Phone panel. Do NOT translate or localize the semicolons! The list MUST also end with a semicolon!
++Keywords=Phone;Mobile;Home;Lock;Keyboard;Vibration;Feedback;Top;Bar;Quick;Settings;Sensors;Scaling;
+--- a/panels/phone/meson.build
++++ b/panels/phone/meson.build
+@@ -0,0 +1,26 @@
++panels_list += cappletname
++desktop = 'gnome-@0@-panel.desktop'.format(cappletname)
++
++i18n.merge_file(
++  type: 'desktop',
++  input: desktop + '.in',
++  output: desktop,
++  po_dir: po_dir,
++  install: true,
++  install_dir: control_center_desktopdir
++)
++
++sources = files(
++  'cc-phone-panel.c',
++)
++
++panels_libs += static_library(
++  cappletname,
++  sources: sources,
++  include_directories: [ top_inc, common_inc ],
++  dependencies: [ common_deps, dependency('gmodule-2.0') ],
++  c_args: cflags + [
++    # The shell's settings pages as a module, see phosh-mobile-settings
++    '-DPHONE_PANELS_MODULE="@0@"'.format(control_center_prefix / get_option('libdir') / 'phosh-mobile-settings' / 'libphosh-mobile-settings-panels.so'),
++  ]
++)
+--- a/po/POTFILES.in
++++ b/po/POTFILES.in
+@@ -69,6 +69,8 @@
+ panels/mouse/gnome-mouse-panel.desktop.in
+ panels/multitasking/cc-multitasking-panel.blp
+ panels/multitasking/gnome-multitasking-panel.desktop.in
++panels/phone/cc-phone-panel.c
++panels/phone/gnome-phone-panel.desktop.in
+ panels/network/cc-net-proxy-page.blp
+ panels/network/cc-net-proxy-page.c
+ panels/network/cc-network-panel.blp
+--- a/shell/cc-panel-list.c
++++ b/shell/cc-panel-list.c
+@@ -348,6 +348,7 @@
+     "power",
+     "multitasking",
+     "background",
++    "phone",
+ 
+     "separator",
+ 
+--- a/shell/cc-panel-loader.c
++++ b/shell/cc-panel-loader.c
+@@ -48,6 +48,7 @@
+ #endif /* BUILD_NETWORK */
+ extern GType cc_notifications_panel_get_type (void);
+ extern GType cc_online_accounts_panel_get_type (void);
++extern GType cc_phone_panel_get_type (void);
+ extern GType cc_power_panel_get_type (void);
+ extern GType cc_printers_panel_get_type (void);
+ extern GType cc_privacy_panel_get_type (void);
+@@ -68,6 +69,7 @@
+ #ifdef BUILD_NETWORK
+ extern void cc_wifi_panel_static_init_func (void);
+ #endif /* BUILD_NETWORK */
++extern void cc_phone_panel_static_init_func (void);
+ extern void cc_sharing_panel_static_init_func (void);
+ #ifdef BUILD_WACOM
+ extern void cc_wacom_panel_static_init_func (void);
+@@ -101,6 +103,7 @@
+ #endif
+     PANEL_TYPE ("notifications", cc_notifications_panel_get_type, NULL),
+     PANEL_TYPE ("online-accounts", cc_online_accounts_panel_get_type, NULL),
++    PANEL_TYPE ("phone", cc_phone_panel_get_type, cc_phone_panel_static_init_func),
+     PANEL_TYPE ("power", cc_power_panel_get_type, NULL),
+     PANEL_TYPE ("printers", cc_printers_panel_get_type, NULL),
+     PANEL_TYPE ("privacy", cc_privacy_panel_get_type, NULL),

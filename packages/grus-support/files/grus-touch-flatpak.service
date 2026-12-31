@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Touch sizes for GNOME apps that come as Flatpak
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/grus-touch-flatpak
+Nice=10
+
+[Install]
+WantedBy=default.target

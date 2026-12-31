@@ -1,0 +1,155 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""grus-touch-flatpak [off | list]: touch sizes for the GNOME apps that come as Flatpak.
+
+A Flatpak app brings its own libadwaita, so the system's stylesheet with touch sizes (grus-touch-css) never reaches it.
+For every installed app whose runtime has libadwaita this makes that runtime's stylesheet with the phone's additions at
+its end (in ~/.local/share/grus/touch/) and tells the app to use it: an override of the user with the variable
+G_RESOURCE_OVERLAYS and read-only sight of that folder. Runs at the start of the session and after every change of the
+installed Flatpaks (grus-touch-flatpak.path). Apps named in /etc/grus/touch-flatpak-skip are left alone (shell patterns).
+'off' takes the overrides away again, 'list' only says what it would do."""
+import fnmatch, os, subprocess, sys
+from gi.repository import GLib
+
+HOME = os.path.expanduser('~')
+OUT = os.path.join(GLib.get_user_data_dir(), 'grus', 'touch')
+OVR = os.path.join(GLib.get_user_data_dir(), 'flatpak', 'overrides')
+ADDED = '/usr/share/grus/grus-touch.css'
+SKIP = '/etc/grus/touch-flatpak-skip'
+RES = '/org/gnome/Adwaita/styles/'
+SIGHT = 'xdg-data/grus/touch:ro'
+mode = sys.argv[1] if len(sys.argv) > 1 else 'on'
+
+
+def run(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True).stdout
+    except OSError:             # no flatpak on this system: nothing to do
+        return ''
+
+
+def skips():
+    try:
+        return [l.strip() for l in open(SKIP) if l.strip() and not l.startswith('#')]
+    except OSError:
+        return []
+
+
+def apps():
+    """(app id, runtime ref) of every installed app, the user's installation first."""
+    seen = {}
+    for inst in ('--user', '--system'):
+        for line in run('flatpak', 'list', inst, '--app', '--columns=application,runtime').splitlines():
+            p = line.split('\t')
+            if len(p) == 2 and p[0] not in seen:
+                seen[p[0]] = p[1]
+    return seen
+
+
+def stylesheet(runtime):
+    """Writes the runtime's stylesheet(s) with the additions; returns the value for G_RESOURCE_OVERLAYS or None."""
+    where = run('flatpak', 'info', '--show-location', 'runtime/' + runtime).strip()
+    lib = None
+    for top, _dirs, files in os.walk(os.path.join(where, 'files')):
+        if top.count(os.sep) - where.count(os.sep) > 3:
+            continue
+        if 'libadwaita-1.so.0' in files:
+            lib = os.path.join(top, 'libadwaita-1.so.0'); break
+    if not lib:
+        return None
+    have = run('gresource', 'list', lib).split()
+    # one file since libadwaita 1.9; before that a normal and a high-contrast one
+    names = [n for n in ('gtk.css', 'default.css', 'high-contrast.css') if RES + n in have]
+    if not names:
+        return None
+    if 'gtk.css' in names:
+        names = ['gtk.css']
+    folder = os.path.join(OUT, runtime.replace('/', '_'))
+    os.makedirs(folder, exist_ok=True)
+    added = open(ADDED).read()
+    pairs = []
+    for n in names:
+        css = run('gresource', 'extract', lib, RES + n)
+        if len(css) < 10000:
+            return None
+        path = os.path.join(folder, n)
+        new = css + '\n' + added
+        try:
+            same = open(path).read() == new
+        except OSError:
+            same = False
+        if not same:
+            with open(path + '.new', 'w') as f:
+                f.write(new)
+            os.replace(path + '.new', path)
+        pairs.append(RES + n + '=' + path)
+    return ':'.join(pairs)
+
+
+def override(app, value):
+    """Sets (value) or takes away (None) our two entries in the user's override file of the app. True if it changed."""
+    path = os.path.join(OVR, app)
+    kf = GLib.KeyFile()
+    try:
+        kf.load_from_file(path, GLib.KeyFileFlags.KEEP_COMMENTS)
+        before = kf.to_data()[0]
+    except GLib.Error:
+        before = ''
+    try:
+        fs = [x for x in kf.get_string_list('Context', 'filesystems') if x]
+    except GLib.Error:
+        fs = []
+    try:
+        old = kf.get_string('Environment', 'G_RESOURCE_OVERLAYS')
+    except GLib.Error:
+        old = None
+    if old and OUT not in old:
+        return False            # somebody else's setting: not ours to change
+    fs = [x for x in fs if x != SIGHT]
+    if value:
+        fs.append(SIGHT)
+        kf.set_string('Environment', 'G_RESOURCE_OVERLAYS', value)
+    elif old:
+        kf.remove_key('Environment', 'G_RESOURCE_OVERLAYS')
+    if fs:
+        kf.set_string_list('Context', 'filesystems', fs)
+    else:
+        try:
+            kf.remove_key('Context', 'filesystems')
+        except GLib.Error:
+            pass
+    for group in ('Context', 'Environment'):
+        try:
+            if not kf.get_keys(group)[0]:
+                kf.remove_group(group)
+        except GLib.Error:
+            pass
+    after = kf.to_data()[0]
+    if after == before:
+        return False
+    if mode == 'list':
+        return True
+    if after.strip():
+        os.makedirs(OVR, exist_ok=True)
+        with open(path + '.new', 'w') as f:
+            f.write(after)
+        os.replace(path + '.new', path)
+    elif os.path.exists(path):
+        os.remove(path)
+    return True
+
+
+skip = skips()
+sheets = {}
+for app, runtime in sorted(apps().items()):
+    if any(fnmatch.fnmatch(app, pat) for pat in skip):
+        print(f'{app}: left alone (skip list)')
+        continue
+    value = None
+    if mode != 'off':
+        if runtime not in sheets:
+            sheets[runtime] = stylesheet(runtime)
+        value = sheets[runtime]
+    changed = override(app, value)
+    what = 'touch sizes from ' + runtime if value else ('no libadwaita in ' + runtime if mode != 'off' else 'off')
+    print(f"{app}: {what}{' (changed)' if changed else ''}")

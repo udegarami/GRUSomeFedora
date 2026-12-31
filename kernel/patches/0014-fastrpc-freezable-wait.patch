@@ -1,0 +1,24 @@
+Subject: misc: fastrpc: wait freezably for the remote processor
+
+Without it the sensor process on the audio processor crashes at every resume.
+
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -1328,7 +1328,16 @@
+ 		if (!wait_for_completion_timeout(&ctx->work, 10 * HZ))
+ 			err = -ETIMEDOUT;
+ 	} else {
+-		err = wait_for_completion_interruptible(&ctx->work);
++		/*
++		 * A listener thread of a user-space helper waits here for hours.
++		 * The freezer's fake signal would end the wait with -ERESTARTSYS
++		 * and the restarted ioctl would send the same request to the DSP
++		 * a second time, which kills the DSP's process on resume
++		 * (err_qdi.c: EX:sensor_process: frpc_dsp). Let the freezer freeze
++		 * the task where it is instead; real signals still end the wait.
++		 */
++		err = wait_for_completion_state(&ctx->work,
++						TASK_INTERRUPTIBLE | TASK_FREEZABLE);
+ 	}
+ 
+ 	return err;

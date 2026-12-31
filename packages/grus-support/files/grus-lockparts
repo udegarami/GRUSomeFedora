@@ -1,0 +1,11 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Lock every partition of the phone except userdata (our file system) against writing. Runs at every start.
+for i in 1 2 3 4 5 6 7 8 9 10; do [ -e /dev/disk/by-partlabel/modemst2 ] && [ -e /dev/disk/by-partlabel/xbl ] && break; sleep 1; done
+lock=(); for u in /sys/class/block/sd*[0-9]/uevent; do
+  name=; dev=; while IFS='=' read -r k v; do case $k in PARTNAME) name=$v;; DEVNAME) dev=$v;; esac; done < "$u"
+  [ -n "$dev" ] && [ "$name" != userdata ] && lock+=("/dev/$dev")
+done
+[ ${#lock[@]} -gt 0 ] && blockdev --setro "${lock[@]}"
+rw=; for u in /sys/class/block/sd*[0-9]; do read -r r < "$u/ro"; [ "$r" = 0 ] && { while IFS='=' read -r k v; do [ "$k" = PARTNAME ] && rw="$rw $v"; done < "$u/uevent"; }; done
+echo "locked ${#lock[@]} partitions read-only; still writable:${rw:- none}"

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Icons of the apps in one style
+
+[Service]
+Type=oneshot
+Nice=15
+# an installation writes several files
+ExecStartPre=/usr/bin/sleep 5
+ExecStart=/usr/bin/grus-icons

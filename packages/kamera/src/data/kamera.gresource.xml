@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/page/grus/Kamera/icons/scalable/actions">
+    <file alias="kamera-flash-on-symbolic.svg">icons/kamera-flash-on-symbolic.svg</file>
+    <file alias="kamera-flash-auto-symbolic.svg">icons/kamera-flash-auto-symbolic.svg</file>
+    <file alias="kamera-flash-off-symbolic.svg">icons/kamera-flash-off-symbolic.svg</file>
+  </gresource>
+</gresources>

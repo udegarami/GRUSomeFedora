@@ -1,0 +1,816 @@
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -35,6 +35,8 @@
+   'ms-convergence-panel.h',
+   'ms-debug-info.c',
+   'ms-debug-info.h',
++  'ms-embed.c',
++  'ms-embed.h',
+   'ms-features-panel.c',
+   'ms-features-panel.h',
+   'ms-feedback-panel.c',
+@@ -151,6 +153,16 @@
+   dependencies: mobile_settings_deps,
+ )
+ 
++# The panels as a module for other settings applications (GNOME Settings' "Phone" panel)
++shared_module(
++  'phosh-mobile-settings-panels',
++  include_directories: [conf_tweaks_inc, proto_inc],
++  link_whole: ms_lib,
++  dependencies: mobile_settings_deps,
++  install: true,
++  install_dir: pkglibdir,
++)
++
+ if get_option('gcc-panels')
+ 
+   gcc = subproject(
+--- a/src/ms-application.c
++++ b/src/ms-application.c
+@@ -30,7 +30,7 @@
+ 
+ #include <gdk/wayland/gdkwayland.h>
+ #include <wayland-client.h>
+-#include <glib/gi18n.h>
++#include <glib/gi18n-lib.h>
+ 
+ #define PHOC_LAYER_SHELL_EFFECTS_PROTOCOL_NAME "zphoc_layer_shell_effects_v1"
+ #define PHOSH_PRIVATE_PROTOCOL_NAME "phosh_private"
+--- a/src/ms-audio-devices.c
++++ b/src/ms-audio-devices.c
+@@ -16,7 +16,7 @@
+ #include "gvc-mixer-control.h"
+ 
+ #include <gmobile.h>
+-#include <glib/gi18n.h>
++#include <glib/gi18n-lib.h>
+ #include <gio/gio.h>
+ 
+ /**
+--- a/src/ms-cb-message-row.c
++++ b/src/ms-cb-message-row.c
+@@ -12,7 +12,7 @@
+ 
+ #include "ms-cb-message-row.h"
+ 
+-#include <glib/gi18n.h>
++#include <glib/gi18n-lib.h>
+ 
+ /**
+  * MsCbMessageRow:
+--- a/src/ms-cc-panels.c
++++ b/src/ms-cc-panels.c
+@@ -17,7 +17,7 @@
+ #include <NetworkManager.h>
+ #include <adwaita.h>
+ 
+-#include <glib/gi18n.h>
++#include <glib/gi18n-lib.h>
+ 
+ #define MAX_KEYWORDS 4
+ 
+--- a/src/ms-compositor-panel.c
++++ b/src/ms-compositor-panel.c
+@@ -12,6 +12,7 @@
+ 
+ #include "ms-application.h"
+ #include "ms-compositor-panel.h"
++#include "ms-embed.h"
+ #include "ms-scale-to-fit-row.h"
+ #include "ms-util.h"
+ 
+@@ -80,11 +81,17 @@
+ }
+ 
+ static void
+-on_toplevel_tracker_changed (MsCompositorPanel *self, GParamSpec *spec, MsApplication *app)
++on_toplevel_tracker_changed (MsCompositorPanel *self, GParamSpec *spec, GApplication *app)
+ {
+-  MsToplevelTracker *tracker = ms_application_get_toplevel_tracker (app);
++  MsToplevelTracker *tracker;
+   g_auto (GStrv) app_ids = NULL;
+ 
++  /* Inside another application there's no MsApplication */
++  if (MS_IS_APPLICATION (app))
++    tracker = ms_application_get_toplevel_tracker (MS_APPLICATION (app));
++  else
++    tracker = ms_embed_get_toplevel_tracker ();
++
+   if (tracker == NULL)
+     return;
+ 
+@@ -137,7 +144,7 @@
+ static void
+ ms_compositor_panel_init (MsCompositorPanel *self)
+ {
+-  MsApplication *app;
++  GApplication *app;
+ 
+   gtk_widget_init_template (GTK_WIDGET (self));
+ 
+@@ -154,10 +161,12 @@
+                    "active",
+                    G_SETTINGS_BIND_DEFAULT);
+ 
+-  app = MS_APPLICATION (g_application_get_default ());
+-  g_signal_connect_swapped (app, "notify::toplevel-tracker",
+-                            G_CALLBACK (on_toplevel_tracker_changed), self);
+-  on_toplevel_tracker_changed(self, NULL, MS_APPLICATION (g_application_get_default ()));
++  app = g_application_get_default ();
++  if (MS_IS_APPLICATION (app)) {
++    g_signal_connect_swapped (app, "notify::toplevel-tracker",
++                              G_CALLBACK (on_toplevel_tracker_changed), self);
++  }
++  on_toplevel_tracker_changed (self, NULL, app);
+ }
+ 
+ 
+--- a/src/ms-convergence-panel.c
++++ b/src/ms-convergence-panel.c
+@@ -12,6 +12,7 @@
+ 
+ #include "ms-application.h"
+ #include "ms-convergence-panel.h"
++#include "ms-embed.h"
+ #include "ms-scale-to-fit-row.h"
+ #include "ms-util.h"
+ 
+@@ -249,11 +250,17 @@
+ 
+ 
+ static void
+-on_head_tracker_changed (MsConvergencePanel *self, GParamSpec *spec, MsApplication *app)
++on_head_tracker_changed (MsConvergencePanel *self, GParamSpec *spec, GApplication *app)
+ {
+-  MsHeadTracker *tracker = ms_application_get_head_tracker (app);
++  MsHeadTracker *tracker;
+   GPtrArray *heads;
+ 
++  /* Inside another application there's no MsApplication */
++  if (MS_IS_APPLICATION (app))
++    tracker = ms_application_get_head_tracker (MS_APPLICATION (app));
++  else
++    tracker = ms_embed_get_head_tracker ();
++
+   if (tracker == NULL)
+     return;
+ 
+@@ -309,14 +316,16 @@
+ static void
+ ms_convergence_panel_init (MsConvergencePanel *self)
+ {
+-  MsApplication *app;
++  GApplication *app;
+ 
+   gtk_widget_init_template (GTK_WIDGET (self));
+ 
+-  app = MS_APPLICATION (g_application_get_default ());
+-  g_signal_connect_swapped (app, "notify::head-tracker",
+-                            G_CALLBACK (on_head_tracker_changed), self);
+-  on_head_tracker_changed(self, NULL, MS_APPLICATION (g_application_get_default ()));
++  app = g_application_get_default ();
++  if (MS_IS_APPLICATION (app)) {
++    g_signal_connect_swapped (app, "notify::head-tracker",
++                              G_CALLBACK (on_head_tracker_changed), self);
++  }
++  on_head_tracker_changed (self, NULL, app);
+ }
+ 
+ 
+--- a/src/ms-embed.c
++++ b/src/ms-embed.c
+@@ -0,0 +1,230 @@
++/*
++ * Copyright (C) 2026 The Phosh Developers
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++#define G_LOG_DOMAIN "ms-embed"
++
++#include "mobile-settings-config.h"
++#include "mobile-settings-resources.h"
++
++#include "ms-embed.h"
++
++#include "ms-alerts-panel.h"
++#include "ms-compositor-panel.h"
++#include "ms-convergence-panel.h"
++#include "ms-features-panel.h"
++#include "ms-feedback-panel.h"
++#include "ms-lockscreen-panel.h"
++#include "ms-osk-panel.h"
++#include "ms-overview-panel.h"
++#include "ms-panel.h"
++#include "ms-sensor-panel.h"
++#include "ms-topbar-panel.h"
++
++#include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
++#include "wlr-output-management-unstable-v1-client-protocol.h"
++
++#include <phosh-plugin.h>
++
++#include <gdk/wayland/gdkwayland.h>
++#include <wayland-client.h>
++
++#include <libfeedback.h>
++#include <glib/gi18n-lib.h>
++
++#define EMBED_RESOURCES "/mobi/phosh/MobileSettings"
++
++static struct zwlr_foreign_toplevel_manager_v1 *embed_toplevel_manager;
++static struct zwlr_output_manager_v1           *embed_output_manager;
++static MsToplevelTracker                       *embed_toplevel_tracker;
++static MsHeadTracker                           *embed_head_tracker;
++
++
++static void
++embed_registry_handle_global (void               *data,
++                              struct wl_registry *registry,
++                              uint32_t            name,
++                              const char         *interface,
++                              uint32_t            version)
++{
++  if (strcmp (interface, zwlr_foreign_toplevel_manager_v1_interface.name) == 0 &&
++      !embed_toplevel_manager) {
++    embed_toplevel_manager =
++      wl_registry_bind (registry, name, &zwlr_foreign_toplevel_manager_v1_interface, 1);
++    embed_toplevel_tracker = ms_toplevel_tracker_new (embed_toplevel_manager);
++  } else if (strcmp (interface, zwlr_output_manager_v1_interface.name) == 0 &&
++             !embed_output_manager) {
++    embed_output_manager =
++      wl_registry_bind (registry, name, &zwlr_output_manager_v1_interface, 2);
++    embed_head_tracker = ms_head_tracker_new (embed_output_manager);
++  }
++}
++
++
++static void
++embed_registry_handle_global_remove (void               *data,
++                                     struct wl_registry *registry,
++                                     uint32_t            name)
++{
++}
++
++
++static const struct wl_registry_listener embed_registry_listener = {
++  embed_registry_handle_global,
++  embed_registry_handle_global_remove
++};
++
++/*
++ * The application learns about the compositor's windows and outputs
++ * at startup. Here that happens when the first panel that needs them
++ * is created, hence we wait for the compositor's answers.
++ */
++static void
++embed_setup_wayland (void)
++{
++  static gboolean done;
++  GdkDisplay *display = gdk_display_get_default ();
++  struct wl_display *wl_display;
++  struct wl_registry *registry;
++
++  if (done || !GDK_IS_WAYLAND_DISPLAY (display))
++    return;
++  done = TRUE;
++
++  wl_display = gdk_wayland_display_get_wl_display (GDK_WAYLAND_DISPLAY (display));
++  registry = wl_display_get_registry (wl_display);
++  wl_registry_add_listener (registry, &embed_registry_listener, NULL);
++  /* Once for the globals, once for what they tell right after the bind */
++  wl_display_roundtrip (wl_display);
++  wl_display_roundtrip (wl_display);
++}
++
++/**
++ * ms_embed_get_toplevel_tracker:
++ *
++ * Get the toplevel tracker when the panels are used inside another
++ * application.
++ *
++ * Returns:(transfer none)(nullable): The tracker
++ */
++MsToplevelTracker *
++ms_embed_get_toplevel_tracker (void)
++{
++  embed_setup_wayland ();
++
++  return embed_toplevel_tracker;
++}
++
++/**
++ * ms_embed_get_head_tracker:
++ *
++ * Get the head tracker when the panels are used inside another
++ * application.
++ *
++ * Returns:(transfer none)(nullable): The tracker
++ */
++MsHeadTracker *
++ms_embed_get_head_tracker (void)
++{
++  embed_setup_wayland ();
++
++  return embed_head_tracker;
++}
++
++/* What the application gets for free from its resource base path */
++static void
++embed_load_look (void)
++{
++  GdkDisplay *display = gdk_display_get_default ();
++  g_autoptr (GtkCssProvider) provider = NULL;
++
++  if (!display)
++    return;
++
++  gtk_icon_theme_add_resource_path (gtk_icon_theme_get_for_display (display),
++                                    EMBED_RESOURCES "/icons");
++
++  provider = gtk_css_provider_new ();
++  gtk_css_provider_load_from_resource (provider, EMBED_RESOURCES "/style.css");
++  gtk_style_context_add_provider_for_display (display,
++                                              GTK_STYLE_PROVIDER (provider),
++                                              GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
++}
++
++/**
++ * ms_embed_new_panel:
++ * @name: The panel's name as on the command line (e.g. `overview`)
++ *
++ * Creates one of the panels for use inside another settings application
++ * (see `libphosh-mobile-settings-panels`).
++ *
++ * Returns:(transfer floating)(nullable): The panel or %NULL if there's
++ *   no such panel or it can't be embedded
++ */
++GtkWidget *
++ms_embed_new_panel (const char *name)
++{
++  static gsize initialised = FALSE;
++  static const struct {
++    const char *name;
++    GType       (*get_type) (void);
++  } panels[] = {
++    { "alerts", ms_alerts_panel_get_type },
++    { "compositor", ms_compositor_panel_get_type },
++    { "convergence", ms_convergence_panel_get_type },
++    { "features", ms_features_panel_get_type },
++    { "feedback", ms_feedback_panel_get_type },
++    { "lockscreen", ms_lockscreen_panel_get_type },
++    { "osk", ms_osk_panel_get_type },
++    { "overview", ms_overview_panel_get_type },
++    { "sensors", ms_sensor_panel_get_type },
++    { "topbar", ms_topbar_panel_get_type },
++  };
++
++  g_return_val_if_fail (name, NULL);
++
++  if (g_once_init_enter (&initialised)) {
++    /* Not ms_internal_init (): the host application keeps its text domain */
++    bind_textdomain_codeset (GETTEXT_PACKAGE, "UTF-8");
++    bindtextdomain (GETTEXT_PACKAGE, LOCALEDIR);
++    mobile_settings_register_resource ();
++    embed_load_look ();
++    /* What the application sets up for the panels at startup */
++    g_io_extension_point_register (PHOSH_PLUGIN_EXTENSION_POINT_LOCKSCREEN_WIDGET_PREFS);
++    g_io_extension_point_register (PHOSH_PLUGIN_EXTENSION_POINT_QUICK_SETTING_WIDGET_PREFS);
++    if (!lfb_is_initted ()) {
++      g_autoptr (GError) err = NULL;
++
++      if (!lfb_init (MOBILE_SETTINGS_APP_ID, &err))
++        g_warning ("Failed to init libfeedback: %s", err->message);
++    }
++    g_once_init_leave (&initialised, TRUE);
++  }
++
++  for (guint i = 0; i < G_N_ELEMENTS (panels); i++) {
++    if (g_str_equal (panels[i].name, name))
++      return g_object_new (panels[i].get_type (), NULL);
++  }
++
++  return NULL;
++}
++
++/**
++ * ms_embed_panel_handle_options:
++ * @panel: A panel from [func@ms_embed_new_panel]
++ * @params: The options as on the `set-panel` action
++ *
++ * Hand options to a panel that is used inside another settings application.
++ *
++ * Returns: %TRUE if the panel took the options
++ */
++gboolean
++ms_embed_panel_handle_options (GtkWidget *panel, GVariant *params)
++{
++  g_return_val_if_fail (MS_IS_PANEL (panel), FALSE);
++  g_return_val_if_fail (params, FALSE);
++
++  return ms_panel_handle_options (MS_PANEL (panel), params);
++}
+--- a/src/ms-embed.h
++++ b/src/ms-embed.h
+@@ -0,0 +1,21 @@
++/*
++ * Copyright (C) 2026 The Phosh Developers
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++#pragma once
++
++#include "ms-head-tracker.h"
++#include "ms-toplevel-tracker.h"
++
++#include <gtk/gtk.h>
++
++G_BEGIN_DECLS
++
++GtkWidget         *ms_embed_new_panel            (const char *name);
++gboolean           ms_embed_panel_handle_options (GtkWidget *panel, GVariant *params);
++MsToplevelTracker *ms_embed_get_toplevel_tracker (void);
++MsHeadTracker     *ms_embed_get_head_tracker     (void);
++
++G_END_DECLS
+--- a/src/ms-features-panel.c
++++ b/src/ms-features-panel.c
+@@ -10,7 +10,7 @@
+ #include "ms-features-panel.h"
+ #include "ms-util.h"
+ 
+-#include <glib/gi18n.h>
++#include <glib/gi18n-lib.h>
+ 
+ struct _MsFeaturesPanel {
+   MsPanel        parent;
+--- a/src/ms-feedback-panel.c
++++ b/src/ms-feedback-panel.c
+@@ -27,7 +27,7 @@
+ #include <gmobile.h>
+ 
+ #include <gio/gdesktopappinfo.h>
+-#include <glib/gi18n.h>
++#include <glib/gi18n-lib.h>
+ 
+ /* Verbatim from feedbackd */
+ #define FEEDBACKD_SCHEMA_ID "org.sigxcpu.feedbackd"
+--- a/src/ms-lang-panel.c
++++ b/src/ms-lang-panel.c
+@@ -25,7 +25,7 @@
+ #include <act/act.h>
+ #include <polkit/polkit.h>
+ 
+-#include <glib/gi18n.h>
++#include <glib/gi18n-lib.h>
+ 
+ #include <locale.h>
+ 
+--- a/src/ms-lockscreen-panel.c
++++ b/src/ms-lockscreen-panel.c
+@@ -17,7 +17,7 @@
+ #include <libportal-gtk4/portal-gtk4.h>
+ 
+ #include <gio/gdesktopappinfo.h>
+-#include <glib/gi18n.h>
++#include <glib/gi18n-lib.h>
+ 
+ #include <phosh-plugin.h>
+ 
+--- a/src/ms-main.c
++++ b/src/ms-main.c
+@@ -27,7 +27,7 @@
+ #include "ms-updates-panel.h"
+ #include "ms-welcome-panel.h"
+ 
+-#include <glib/gi18n.h>
++#include <glib/gi18n-lib.h>
+ 
+ static void
+ ms_init_types (void)
+--- a/src/ms-osk-panel.c
++++ b/src/ms-osk-panel.c
+@@ -19,7 +19,7 @@
+ 
+ #include <gmobile.h>
+ 
+-#include <glib/gi18n.h>
++#include <glib/gi18n-lib.h>
+ 
+ #define PHOSH_OSK_DBUS_NAME "sm.puri.OSK0"
+ 
+--- a/src/ms-overview-panel.c
++++ b/src/ms-overview-panel.c
+@@ -19,7 +19,7 @@
+ #include <phosh-settings-enums.h>
+ 
+ #include <gio/gdesktopappinfo.h>
+-#include <glib/gi18n.h>
++#include <glib/gi18n-lib.h>
+ 
+ #define FAVORITES_KEY            "favorites"
+ #define APP_FILTER_MODE_KEY      "app-filter-mode"
+--- a/src/ms-sensor-panel.c
++++ b/src/ms-sensor-panel.c
+@@ -10,7 +10,7 @@
+ #include "ms-sensor-panel.h"
+ #include "dbus/iio-sensor-proxy-dbus.h"
+ 
+-#include <glib/gi18n.h>
++#include <glib/gi18n-lib.h>
+ 
+ 
+ #define IIO_SENSOR_PROXY_DBUS_NAME       "net.hadess.SensorProxy"
+--- a/src/ms-sound-row.c
++++ b/src/ms-sound-row.c
+@@ -19,7 +19,7 @@
+ #include "gmobile.h"
+ 
+ #include <gsound.h>
+-#include <glib/gi18n.h>
++#include <glib/gi18n-lib.h>
+ 
+ #define SOUND_KEY_SCHEMA "org.gnome.desktop.sound"
+ #define CUSTOM_SOUND_THEME_NAME "__custom"
+--- a/src/ms-topbar-panel.c
++++ b/src/ms-topbar-panel.c
+@@ -8,13 +8,15 @@
+ 
+ #define G_LOG_DOMAIN "ms-topbar-panel"
+ 
++#include "mobile-settings-config.h"
++
+ #include "ms-topbar-panel.h"
+ #include "ms-plugin-list-box.h"
+ 
+ #include <phosh-settings-enums.h>
+ 
+ #include <gio/gdesktopappinfo.h>
+-#include <glib/gi18n.h>
++#include <glib/gi18n-lib.h>
+ 
+ #define PHOSH_SCHEMA_ID   "sm.puri.phosh"
+ #define SHELL_LAYOUT_KEY  "shell-layout"
+--- a/src/ms-updates-panel.c
++++ b/src/ms-updates-panel.c
+@@ -14,7 +14,7 @@
+ 
+ #include "libpms.h"
+ 
+-#include <glib/gi18n.h>
++#include <glib/gi18n-lib.h>
+ 
+ struct _MsUpdatesPanel {
+   MsPanel          parent;
+--- a/src/ms-util.c
++++ b/src/ms-util.c
+@@ -7,8 +7,10 @@
+  * Author: Guido Günther <agx@sigxcpu.org>
+  */
+ 
++#include "mobile-settings-config.h"
++
+ #include <ms-util.h>
+-#include <glib/gi18n.h>
++#include <glib/gi18n-lib.h>
+ 
+ #include <libportal/portal.h>
+ #include <libportal-gtk4/portal-gtk4.h>
+--- a/src/ms-window.c
++++ b/src/ms-window.c
+@@ -21,7 +21,7 @@
+ #include "conf-tweaks/ms-tweaks-parser.h"
+ #include "conf-tweaks/ms-tweaks-preferences-page.h"
+ 
+-#include <glib/gi18n.h>
++#include <glib/gi18n-lib.h>
+ 
+ 
+ struct _MsWindow {
+--- a/src/ui/ms-about-panel.ui
++++ b/src/ui/ms-about-panel.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <template class="MsAboutPanel" parent="MsPanel">
+     <child>
+--- a/src/ui/ms-alerts-panel.ui
++++ b/src/ui/ms-alerts-panel.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <template class="MsAlertsPanel" parent="MsPanel">
+     <child>
+--- a/src/ui/ms-audio-device-row.ui
++++ b/src/ui/ms-audio-device-row.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <template class="MsAudioDeviceRow" parent="AdwPreferencesRow">
+     <property name="activatable">False</property>
+     <child>
+--- a/src/ui/ms-cb-message-row.ui
++++ b/src/ui/ms-cb-message-row.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <template class="MsCbMessageRow" parent="AdwExpanderRow">
+     <property name="title">Subject of the CBM</property>
+--- a/src/ui/ms-compositor-panel.ui
++++ b/src/ui/ms-compositor-panel.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <template class="MsCompositorPanel" parent="MsPanel">
+     <child>
+--- a/src/ui/ms-convergence-panel.ui
++++ b/src/ui/ms-convergence-panel.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <template class="MsConvergencePanel" parent="MsPanel">
+     <child>
+--- a/src/ui/ms-features-panel.ui
++++ b/src/ui/ms-features-panel.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <template class="MsFeaturesPanel" parent="MsPanel">
+     <child>
+--- a/src/ui/ms-feedback-panel.ui
++++ b/src/ui/ms-feedback-panel.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <template class="MsFeedbackPanel" parent="MsPanel">
+     <child>
+--- a/src/ui/ms-feedback-row.ui
++++ b/src/ui/ms-feedback-row.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <template class="MsFeedbackRow" parent="AdwComboRow">
+     <property name="model">
+--- a/src/ui/ms-hidden-app-row.ui
++++ b/src/ui/ms-hidden-app-row.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <template class="MsHiddenAppRow" parent="AdwActionRow">
+     <property name="title" translatable="yes">Application</property>
+--- a/src/ui/ms-lang-panel.ui
++++ b/src/ui/ms-lang-panel.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <template class="MsLangPanel" parent="MsPanel">
+     <property name="child">
+--- a/src/ui/ms-lockscreen-panel.ui
++++ b/src/ui/ms-lockscreen-panel.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <template class="MsLockscreenPanel" parent="MsPanel">
+     <child>
+--- a/src/ui/ms-osk-add-shortcut-dialog.ui
++++ b/src/ui/ms-osk-add-shortcut-dialog.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <requires lib="libadwaita" version="1.0"/>
+   <template class="MsOskAddShortcutDialog" parent="AdwDialog">
+--- a/src/ui/ms-osk-panel.ui
++++ b/src/ui/ms-osk-panel.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <template class="MsOskPanel" parent="MsPanel">
+     <child>
+--- a/src/ui/ms-overview-panel.ui
++++ b/src/ui/ms-overview-panel.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <template class="MsOverviewPanel" parent="MsPanel">
+     <child>
+--- a/src/ui/ms-panel-switcher.ui
++++ b/src/ui/ms-panel-switcher.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <template class="MsPanelSwitcher" parent="AdwBin">
+     <property name="child">
+--- a/src/ui/ms-plugin-row.ui
++++ b/src/ui/ms-plugin-row.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <template class="MsPluginRow" parent="AdwActionRow">
+     <property name="activatable-widget">toggle</property>
+--- a/src/ui/ms-scale-to-fit-row.ui
++++ b/src/ui/ms-scale-to-fit-row.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <template class="MsScaleToFitRow" parent="AdwActionRow">
+     <property name="title" translatable="yes">Application</property>
+--- a/src/ui/ms-sensor-panel.ui
++++ b/src/ui/ms-sensor-panel.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <template class="MsSensorPanel" parent="MsPanel">
+     <child>
+--- a/src/ui/ms-sound-row.ui
++++ b/src/ui/ms-sound-row.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <template class="MsSoundRow" parent="AdwActionRow">
+     <child>
+--- a/src/ui/ms-topbar-panel.ui
++++ b/src/ui/ms-topbar-panel.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <template class="MsTopbarPanel" parent="MsPanel">
+     <child>
+--- a/src/ui/ms-updates-panel.ui
++++ b/src/ui/ms-updates-panel.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <template class="MsUpdatesPanel" parent="MsPanel">
+     <property name="child">
+--- a/src/ui/ms-welcome-panel.ui
++++ b/src/ui/ms-welcome-panel.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <template class="MsWelcomePanel" parent="MsPanel">
+     <child>
+--- a/src/ui/ms-window.ui
++++ b/src/ui/ms-window.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <requires lib="gtk" version="4.0"/>
+   <requires lib="libadwaita" version="1.0"/>
+   <template class="MsWindow" parent="AdwApplicationWindow">
+--- a/src/ui/shortcuts-dialog.ui
++++ b/src/ui/shortcuts-dialog.ui
+@@ -1,5 +1,5 @@
+ <?xml version="1.0" encoding="UTF-8"?>
+-<interface>
++<interface domain="phosh-mobile-settings">
+   <object class="AdwShortcutsDialog" id="shortcuts_dialog">
+     <child>
+       <object class="AdwShortcutsSection">

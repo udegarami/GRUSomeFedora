@@ -1,0 +1,256 @@
+Subject: interconnect: qcom: sdm670: set the bus priorities of Android's sdm670-bus.dtsi
+
+The IOMMU's table lookups get the highest priority; camera, display and video ports pass their urgency on.
+
+--- a/drivers/interconnect/qcom/sdm670.c
++++ b/drivers/interconnect/qcom/sdm670.c
+@@ -8,6 +8,7 @@
+ #include <linux/interconnect-provider.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
++#include <linux/regmap.h>
+ #include <dt-bindings/interconnect/qcom,sdm670-rpmh.h>
+ 
+ #include "bcm-voter.h"
+@@ -366,6 +367,12 @@
+ 	.name = "acm_tcu",
+ 	.channels = 1,
+ 	.buswidth = 8,
++	.qosbox = &(const struct qcom_icc_qosbox) {
++		.num_ports = 1,
++		.port_offsets = { 0x10000 },
++		.prio = 7,
++		.urg_fwd = 0,
++	},
+ 	.num_links = 3,
+ 	.link_nodes = { &qns_apps_io,
+ 			&qns_llcc,
+@@ -385,6 +392,12 @@
+ 	.name = "qnm_apps",
+ 	.channels = 2,
+ 	.buswidth = 32,
++	.qosbox = &(const struct qcom_icc_qosbox) {
++		.num_ports = 2,
++		.port_offsets = { 0x12000, 0x13000 },
++		.prio = 0,
++		.urg_fwd = 0,
++	},
+ 	.num_links = 1,
+ 	.link_nodes = { &qns_llcc },
+ };
+@@ -393,6 +406,12 @@
+ 	.name = "qnm_mnoc_hf",
+ 	.channels = 2,
+ 	.buswidth = 32,
++	.qosbox = &(const struct qcom_icc_qosbox) {
++		.num_ports = 2,
++		.port_offsets = { 0x14000, 0x15000 },
++		.prio = 0,
++		.urg_fwd = 1,
++	},
+ 	.num_links = 1,
+ 	.link_nodes = { &qns_llcc },
+ };
+@@ -401,6 +420,12 @@
+ 	.name = "qnm_mnoc_sf",
+ 	.channels = 1,
+ 	.buswidth = 32,
++	.qosbox = &(const struct qcom_icc_qosbox) {
++		.num_ports = 1,
++		.port_offsets = { 0x17000 },
++		.prio = 0,
++		.urg_fwd = 1,
++	},
+ 	.num_links = 3,
+ 	.link_nodes = { &qns_apps_io,
+ 			&qns_llcc,
+@@ -411,6 +436,12 @@
+ 	.name = "qnm_snoc_gc",
+ 	.channels = 1,
+ 	.buswidth = 8,
++	.qosbox = &(const struct qcom_icc_qosbox) {
++		.num_ports = 1,
++		.port_offsets = { 0x18000 },
++		.prio = 0,
++		.urg_fwd = 1,
++	},
+ 	.num_links = 1,
+ 	.link_nodes = { &qns_llcc },
+ };
+@@ -419,6 +450,12 @@
+ 	.name = "qnm_snoc_sf",
+ 	.channels = 1,
+ 	.buswidth = 16,
++	.qosbox = &(const struct qcom_icc_qosbox) {
++		.num_ports = 1,
++		.port_offsets = { 0x19000 },
++		.prio = 0,
++		.urg_fwd = 1,
++	},
+ 	.num_links = 2,
+ 	.link_nodes = { &qns_apps_io,
+ 			&qns_llcc },
+@@ -428,6 +465,12 @@
+ 	.name = "qxm_gpu",
+ 	.channels = 2,
+ 	.buswidth = 32,
++	.qosbox = &(const struct qcom_icc_qosbox) {
++		.num_ports = 2,
++		.port_offsets = { 0x1a000, 0x1b000 },
++		.prio = 0,
++		.urg_fwd = 0,
++	},
+ 	.num_links = 3,
+ 	.link_nodes = { &qns_apps_io,
+ 			&qns_llcc,
+@@ -446,6 +489,12 @@
+ 	.name = "qxm_camnoc_hf0",
+ 	.channels = 1,
+ 	.buswidth = 32,
++	.qosbox = &(const struct qcom_icc_qosbox) {
++		.num_ports = 1,
++		.port_offsets = { 0xa000 },
++		.prio = 0,
++		.urg_fwd = 1,
++	},
+ 	.num_links = 1,
+ 	.link_nodes = { &qns_mem_noc_hf },
+ };
+@@ -454,6 +503,12 @@
+ 	.name = "qxm_camnoc_hf1",
+ 	.channels = 1,
+ 	.buswidth = 32,
++	.qosbox = &(const struct qcom_icc_qosbox) {
++		.num_ports = 1,
++		.port_offsets = { 0xb000 },
++		.prio = 0,
++		.urg_fwd = 1,
++	},
+ 	.num_links = 1,
+ 	.link_nodes = { &qns_mem_noc_hf },
+ };
+@@ -462,6 +517,12 @@
+ 	.name = "qxm_camnoc_sf",
+ 	.channels = 1,
+ 	.buswidth = 32,
++	.qosbox = &(const struct qcom_icc_qosbox) {
++		.num_ports = 1,
++		.port_offsets = { 0x9000 },
++		.prio = 0,
++		.urg_fwd = 1,
++	},
+ 	.num_links = 1,
+ 	.link_nodes = { &qns2_mem_noc },
+ };
+@@ -470,6 +531,12 @@
+ 	.name = "qxm_mdp0",
+ 	.channels = 1,
+ 	.buswidth = 32,
++	.qosbox = &(const struct qcom_icc_qosbox) {
++		.num_ports = 1,
++		.port_offsets = { 0xc000 },
++		.prio = 0,
++		.urg_fwd = 1,
++	},
+ 	.num_links = 1,
+ 	.link_nodes = { &qns_mem_noc_hf },
+ };
+@@ -478,6 +545,12 @@
+ 	.name = "qxm_mdp1",
+ 	.channels = 1,
+ 	.buswidth = 32,
++	.qosbox = &(const struct qcom_icc_qosbox) {
++		.num_ports = 1,
++		.port_offsets = { 0xd000 },
++		.prio = 0,
++		.urg_fwd = 1,
++	},
+ 	.num_links = 1,
+ 	.link_nodes = { &qns_mem_noc_hf },
+ };
+@@ -486,6 +559,12 @@
+ 	.name = "qxm_rot",
+ 	.channels = 1,
+ 	.buswidth = 32,
++	.qosbox = &(const struct qcom_icc_qosbox) {
++		.num_ports = 1,
++		.port_offsets = { 0xe000 },
++		.prio = 0,
++		.urg_fwd = 1,
++	},
+ 	.num_links = 1,
+ 	.link_nodes = { &qns2_mem_noc },
+ };
+@@ -494,6 +573,12 @@
+ 	.name = "qxm_venus0",
+ 	.channels = 1,
+ 	.buswidth = 32,
++	.qosbox = &(const struct qcom_icc_qosbox) {
++		.num_ports = 1,
++		.port_offsets = { 0xf000 },
++		.prio = 0,
++		.urg_fwd = 1,
++	},
+ 	.num_links = 1,
+ 	.link_nodes = { &qns2_mem_noc },
+ };
+@@ -502,6 +587,12 @@
+ 	.name = "qxm_venus1",
+ 	.channels = 1,
+ 	.buswidth = 32,
++	.qosbox = &(const struct qcom_icc_qosbox) {
++		.num_ports = 1,
++		.port_offsets = { 0x10000 },
++		.prio = 0,
++		.urg_fwd = 1,
++	},
+ 	.num_links = 1,
+ 	.link_nodes = { &qns2_mem_noc },
+ };
+@@ -510,6 +601,12 @@
+ 	.name = "qxm_venus_arm9",
+ 	.channels = 1,
+ 	.buswidth = 8,
++	.qosbox = &(const struct qcom_icc_qosbox) {
++		.num_ports = 1,
++		.port_offsets = { 0x11000 },
++		.prio = 0,
++		.urg_fwd = 1,
++	},
+ 	.num_links = 1,
+ 	.link_nodes = { &qns2_mem_noc },
+ };
+@@ -1414,7 +1511,16 @@
+ 	[SLAVE_EBI_CH0] = &ebi,
+ };
+ 
++static const struct regmap_config sdm670_mem_noc_regmap_config = {
++	.reg_bits = 32,
++	.reg_stride = 4,
++	.val_bits = 32,
++	.max_register = 0x271fc,
++	.fast_io = true,
++};
++
+ static const struct qcom_icc_desc sdm670_mem_noc = {
++	.config = &sdm670_mem_noc_regmap_config,
+ 	.nodes = mem_noc_nodes,
+ 	.num_nodes = ARRAY_SIZE(mem_noc_nodes),
+ 	.bcms = mem_noc_bcms,
+@@ -1444,7 +1550,16 @@
+ 	[SLAVE_SERVICE_MNOC] = &srvc_mnoc,
+ };
+ 
++static const struct regmap_config sdm670_mmss_noc_regmap_config = {
++	.reg_bits = 32,
++	.reg_stride = 4,
++	.val_bits = 32,
++	.max_register = 0x1c0fc,
++	.fast_io = true,
++};
++
+ static const struct qcom_icc_desc sdm670_mmss_noc = {
++	.config = &sdm670_mmss_noc_regmap_config,
+ 	.nodes = mmss_noc_nodes,
+ 	.num_nodes = ARRAY_SIZE(mmss_noc_nodes),
+ 	.bcms = mmss_noc_bcms,

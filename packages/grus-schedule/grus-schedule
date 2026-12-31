@@ -1,0 +1,115 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""Light and dark style, night light and quiet time by the clock.
+
+grus-schedule apply    switch what is due now (run by a timer at each of the times, and at login)
+grus-schedule timers   write the timer for the times that are set (the settings window does this)
+grus-schedule status   what is set, and where the clock stands
+
+Style: adaptive (light by day, dark in the evening; the default), light, or dark. The night light, when wanted,
+keeps the same hours. Only the moment a time span begins or ends, or a setting is changed, switches something,
+so what the person switches by hand in between stays.
+"""
+import configparser, datetime, json, os, subprocess, sys
+
+CONFIG = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'grus', 'schedule.ini')
+STATE = os.path.join(os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state'), 'grus', 'schedule.json')
+UNITS = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'systemd', 'user')
+STYLES = ('adaptive', 'light', 'dark')
+COLOR = 'org.gnome.settings-daemon.plugins.color'
+DEFAULTS = {'dark': {'style': 'adaptive', 'from': '20:00', 'to': '07:00', 'night': 'false'}, 'quiet': {'on': 'false', 'from': '22:30', 'to': '07:00', 'vibrate': 'true'}}
+
+
+def load():
+    c = configparser.ConfigParser(); c.read_dict(DEFAULTS); c.read(CONFIG); return c
+
+
+def save(c):
+    os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+    with open(CONFIG + '.new', 'w') as f: c.write(f)
+    os.replace(CONFIG + '.new', CONFIG)
+
+
+def minutes(text):
+    h, m = text.strip().split(':'); h, m = int(h), int(m)
+    if not (0 <= h < 24 and 0 <= m < 60): raise ValueError(text)
+    return h * 60 + m
+
+
+def inside(c, part, now):
+    """Is the clock inside the span of this part? A span may cross midnight; an empty one never applies."""
+    a, b = minutes(c[part]['from']), minutes(c[part]['to'])
+    return a <= now < b if a < b else (now >= a or now < b) if a > b else False
+
+
+def style(c):
+    s = c['dark'].get('style', 'adaptive').strip(); return s if s in STYLES else 'adaptive'
+
+
+def gget(schema, key):
+    r = subprocess.run(['gsettings', 'get', schema, key], capture_output=True, text=True); return r.stdout.strip() if r.returncode == 0 else None
+
+
+def gset(schema, key, value):
+    return subprocess.run(['gsettings', 'set', schema, key, value], capture_output=True).returncode == 0
+
+
+def apply(c, now=None):
+    if now is None: t = datetime.datetime.now(); now = t.hour * 60 + t.minute
+    try: state = json.load(open(STATE))
+    except (OSError, ValueError): state = {}
+    did = []
+    # The night light keeps the hours of the dark style; the system's own service does the fading
+    want = 'on %s %s' % (c['dark']['from'].strip(), c['dark']['to'].strip()) if c['dark'].getboolean('night') else 'off'
+    if state.get('night', 'off') != want:
+        if want == 'off': gset(COLOR, 'night-light-enabled', 'false')
+        else:
+            gset(COLOR, 'night-light-schedule-automatic', 'false')
+            for key, text in (('from', c['dark']['from']), ('to', c['dark']['to'])): gset(COLOR, 'night-light-schedule-' + key, '%.4f' % (minutes(text) / 60))
+            gset(COLOR, 'night-light-enabled', 'true')
+        state['night'] = want; did.append('night light: ' + ('on' if want != 'off' else 'off'))
+    for part in ('dark', 'quiet'):
+        if part == 'dark':
+            mode = style(c); phase = mode if mode != 'adaptive' else 'in' if inside(c, part, now) else 'out'; before = state.get(part, {}).get('phase')
+            if phase == before: continue
+            dark = phase in ('in', 'dark'); gset('org.gnome.desktop.interface', 'color-scheme', 'prefer-dark' if dark else 'default'); state[part] = {'phase': phase}
+            did.append('style: ' + ('dark' if dark else 'light')); continue
+        on = c[part].getboolean('on'); phase = 'in' if on and inside(c, part, now) else 'out'; before = state.get(part, {}).get('phase')
+        if before is None and phase == 'out':          # never switched anything: nothing to undo
+            state[part] = {'phase': 'out'}; continue
+        if phase == before: continue
+        if phase == 'in':
+            state[part] = {'phase': 'in', 'banners': gget('org.gnome.desktop.notifications', 'show-banners'), 'profile': gget('org.sigxcpu.feedbackd', 'profile')}
+            gset('org.gnome.desktop.notifications', 'show-banners', 'false'); gset('org.sigxcpu.feedbackd', 'profile', 'quiet' if c[part].getboolean('vibrate') else 'silent')
+        else:
+            old = state.get(part, {}); gset('org.gnome.desktop.notifications', 'show-banners', old.get('banners') or 'true'); gset('org.sigxcpu.feedbackd', 'profile', old.get('profile') or "'full'")
+            state[part] = {'phase': 'out'}
+        did.append('%s: %s' % (part, 'begins' if phase == 'in' else 'ends'))
+    os.makedirs(os.path.dirname(STATE), exist_ok=True); json.dump(state, open(STATE, 'w')); return did
+
+
+def timers(c):
+    """One timer with all the times; none when nothing is switched on."""
+    times = sorted({c[p][k].strip() for p in ('dark', 'quiet') if (style(c) == 'adaptive' if p == 'dark' else c[p].getboolean('on')) for k in ('from', 'to')})
+    path = os.path.join(UNITS, 'grus-schedule.timer'); ctl = ['systemctl', '--user', '--quiet']
+    if not times:
+        subprocess.run(ctl + ['disable', '--now', 'grus-schedule.timer'], capture_output=True)
+        if os.path.exists(path): os.unlink(path)
+        subprocess.run(ctl + ['daemon-reload'], capture_output=True); return []
+    os.makedirs(UNITS, exist_ok=True)
+    with open(path, 'w') as f:
+        f.write('# Written by grus-schedule from %s\n[Unit]\nDescription=Style and quiet time by the clock\n\n[Timer]\n' % CONFIG)
+        f.write(''.join('OnCalendar=*-*-* %s:00\n' % t for t in times) + 'OnStartupSec=15\nAccuracySec=20s\n\n[Install]\nWantedBy=timers.target\n')
+    subprocess.run(ctl + ['daemon-reload'], capture_output=True); subprocess.run(ctl + ['enable', '--now', 'grus-schedule.timer'], capture_output=True)
+    subprocess.run(ctl + ['restart', 'grus-schedule.timer'], capture_output=True); return times
+
+
+if __name__ == '__main__':
+    what = sys.argv[1] if len(sys.argv) > 1 else 'apply'; c = load()
+    if what == 'apply': print('\n'.join(apply(c)) or 'nothing due')
+    elif what == 'timers': print('times: ' + (' '.join(timers(c)) or 'none'))
+    elif what == 'status':
+        t = datetime.datetime.now(); now = t.hour * 60 + t.minute
+        print('style: %s, dark from %s to %s, %s now; night light %s' % (style(c), c['dark']['from'], c['dark']['to'], 'inside' if inside(c, 'dark', now) else 'outside', 'on' if c['dark'].getboolean('night') else 'off'))
+        print('quiet: %s, %s to %s, %s now' % ('on' if c['quiet'].getboolean('on') else 'off', c['quiet']['from'], c['quiet']['to'], 'inside' if inside(c, 'quiet', now) else 'outside'))
+    else: sys.exit(__doc__)

@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Mi 9 SE: sleep when the screen is off
+After=multi-user.target ModemManager.service
+
+[Service]
+ExecStart=/usr/libexec/grus-autosleep
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

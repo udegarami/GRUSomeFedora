@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Camera
+Comment=Take pictures and videos with all cameras of the Mi 9 SE
+Exec=kamera
+Icon=page.grus.Kamera
+Categories=GNOME;GTK;Photography;Graphics;
+Keywords=photo;picture;video;film;selfie;
+StartupNotify=true
+DBusActivatable=false
+X-Purism-FormFactor=Workstation;Mobile;

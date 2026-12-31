@@ -1,0 +1,92 @@
+# What we changed in the interface
+
+Phosh stays Phosh: GTK, libadwaita, GNOME apps. The changes below make it behave more like the phone launchers people know, and give it one look:
+black, white, one accent colour, and dots in the manner of a dot matrix display. Fonts and drawings are our own or free ones.
+
+Each change lives in one patch per package in [`packages/`](../packages/README.md). What Phosh does by itself is described on
+[phosh.mobi](https://phosh.mobi).
+
+## Home page (package `phosh`)
+
+**Why:** stock Phosh shows the running apps and the app list as one screen. People coming from Android expect a page of their own with the
+wallpaper, a clock and widgets, and the apps one swipe away.
+
+* A grid of four columns with pages side by side (`home-grid.c`). It knows nothing about widgets: it places children, moves them with the finger,
+  swaps, removes and resizes them, and tells the page when the layout changed.
+* The widgets (`home-widgets.c`): one table with every kind, its default size and the sizes it can take; one function per kind that builds it.
+  A widget learns its size through style classes (`cols-N`, `rows-N`), so most of the adapting is done in the style sheet.
+* The page (`home-page.c`) ties both together, holds the list of widgets to pick from, and stores the layout in the setting
+  `sm.puri.phosh home-layout`: kind, options, page, column, row, columns, rows.
+* The weather comes from libgweather. The services it asks want a contact address of whoever runs the software; it is the setting
+  `weather-contact`, and without it the weather widgets say that they aren't set up and ask nothing.
+* The kinds today: clock, clock with hands, world clock, next alarm; at a glance (next event or alarm), date, month, next event, agenda;
+  weather, sunrise and sunset (worked out on the phone, no network); note (a text file from Documents); photo; media player; battery,
+  batteries of connected devices, storage, memory, switches for Wi-Fi, Bluetooth, torch, silent and dark style; search; app shortcuts.
+  The chooser lists them as a catalogue, grouped under the app that a tap on the widget opens.
+* Panel, dialogs and the volume bar are light by day and dark at night, with the style of the apps (see "By the clock").
+
+## Display server (package `phoc`)
+
+**Why:** what moves on the screen should be moved by the graphics chip, not redrawn by the shell.
+
+* Sheets, the app list, turning the screen and the back gesture are animated in phoc; Phosh paints each picture once.
+* A swipe up on the home page drags the app list. While the page is being arranged the shell withdraws that, so widgets can be dragged upwards.
+
+## Lock screen and SIM PIN (package `phosh`)
+
+* The code is checked at the sixth digit (`sm.puri.phosh.lockscreen auto-submit-length`).
+* The SIM PIN is asked for with a number pad instead of the full keyboard.
+
+## Back gesture (`grus-back`, package `libadwaita`)
+
+**Why:** Linux apps have no common "back". A small program watches the screen edges and sends a key; a patch to libadwaita makes its apps go back
+one page or close the top dialog on that key, also when they don't have the keyboard focus. On an app's first page it leads to the home page, and a second swipe closes the app.
+
+## Quick settings (package `phosh`)
+
+Two large tiles, round switches, and thick sliders for brightness and volume whose filled part shows the value.
+
+## App icons (`grus-icons`)
+
+A program draws every app's icon in one style from the app's own symbol, or, where there is none, filters the app's logo into dots. A path unit
+runs it whenever an app is installed. The app "App Icons" picks the style.
+
+## Keyboard (package `stevia`)
+
+Layouts on QWERTZ for six languages, Arabic, Japanese, typing by swiping, word lists, and a key that opens the login picker (`phosh-autofill`,
+which talks to Bitwarden through `rbw`).
+
+## Screenshot keys (package `phosh`)
+
+Power + Volume Down takes a screenshot.
+
+## One settings app (packages `gnome-control-center`, `phosh-mobile-settings`, `phosh`)
+
+**Why:** a phone has one Settings app. Stock Phosh has two: GNOME Settings, and Mobile Settings for everything about the shell.
+
+* GNOME Settings gets a panel "Phone" that only exists when it runs under Phosh. It loads Mobile Settings' pages from a module and shows them
+  inside its own window (`grus-phone-panel.patch`); Mobile Settings is built so that it offers its pages as that module (`grus-pms-embed.patch`).
+* Apps can mark themselves as phone settings in their desktop file and then show up in the panel's group "More".
+* The gear and the long presses in the shell's pull-down panel open GNOME Settings at the matching page.
+* Phosh's own developers go the other way round, GNOME's panels inside Mobile Settings. When that is complete, it is the one to use.
+
+## By the clock (`grus-schedule`)
+
+Light style by day, dark at night, night light and quiet time, each with its own times, in one small settings page. A timer runs it at the
+times set; nothing stays in memory in between.
+
+## Unlocking at home (`grus-home-unlock`)
+
+Off unless you switch it on. The lock screen opens without the code only while all of this holds: the phone is connected to a Wi-Fi
+network that you marked as home, that network has a password, and the code was entered in this session within the last four hours. After a
+restart the code comes first. Whatever ends the helper puts the code back.
+
+## File picker (`grus-file-picker`)
+
+Apps that ask the system for a file get the picker of Files, which fits a phone screen, instead of the desktop dialog. Files is started
+without portal use of its own for this, otherwise it and the portal service wait for each other when the session starts.
+
+## Apps kept ready (`grus-keep`)
+
+A small library that keeps a GTK 4 app alive with its window built after the window was closed, so that the next opening takes a third of a
+second. Used for Calendar.

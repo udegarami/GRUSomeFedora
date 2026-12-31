@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Makes libadwaita's stylesheet with the phone's touch sizes added at its end (/run/grus/adwaita-touch.css).
+# Apps get it through G_RESOURCE_OVERLAYS (environment.d/61-grus-touch.conf); without the file they use the built-in one.
+# Rules at this level sit below an app's own style rules, so an app that sizes its buttons itself keeps them.
+set -e
+umask 022; mkdir -p /run/grus
+for l in /usr/lib64/libadwaita-1.so.0 /usr/lib/libadwaita-1.so.0; do [ -e "$l" ] && break; done
+gresource extract "$l" /org/gnome/Adwaita/styles/gtk.css > /run/grus/adwaita-touch.css.new
+[ -s /run/grus/adwaita-touch.css.new ]
+cat /usr/share/grus/grus-touch.css >> /run/grus/adwaita-touch.css.new
+mv -f /run/grus/adwaita-touch.css.new /run/grus/adwaita-touch.css

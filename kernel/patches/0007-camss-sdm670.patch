@@ -1,0 +1,722 @@
+Subject: media: qcom: camss: sdm670: reliable raw capture, focus detection pixels
+
+- csid_res_670 listed clock rates for the VFE clock, so the CSID put it back to 100 MHz and fast sensors failed to start
+- the CSIPHYs need the refgen supply, otherwise the cameras work only while the display is on
+- interconnect votes, and a request for the VDD_CX level of its own
+- raw images in whole 2 MB blocks, VFE clock and CAMNOC priorities as on Android: no more RDI overflows
+- a second video node can take the focus detection pixels of a sensor (data type 0x34, the IMX586 sends them) next to the image
+- a line that stops while others go on waits until its write masters have stopped; they wrote into freed buffers before
+
+--- a/drivers/media/platform/qcom/camss/camss.c
++++ b/drivers/media/platform/qcom/camss/camss.c
+@@ -21,6 +21,7 @@
+ #include <linux/slab.h>
+ #include <linux/videodev2.h>
+ 
++#include <dt-bindings/power/qcom,rpmhpd.h>
+ #include <media/media-device.h>
+ #include <media/v4l2-async.h>
+ #include <media/v4l2-device.h>
+@@ -1068,7 +1069,9 @@
+ 	{
+ 		.regulators = {
+ 			{ .supply = "vdda-phy", .init_load_uA = 42800 },
+-			{ .supply = "vdda-pll", .init_load_uA = 13900 }
++			{ .supply = "vdda-pll", .init_load_uA = 13900 },
++			/* reference generator: otherwise only on while the DSI PHY runs */
++			{ .supply = "refgen" }
+ 		},
+ 		.clock = { "soc_ahb", "cpas_ahb",
+ 			   "csiphy0", "csiphy0_timer" },
+@@ -1089,7 +1092,9 @@
+ 	{
+ 		.regulators = {
+ 			{ .supply = "vdda-phy", .init_load_uA = 42800 },
+-			{ .supply = "vdda-pll", .init_load_uA = 13900 }
++			{ .supply = "vdda-pll", .init_load_uA = 13900 },
++			/* reference generator: otherwise only on while the DSI PHY runs */
++			{ .supply = "refgen" }
+ 		},
+ 		.clock = { "soc_ahb", "cpas_ahb",
+ 			   "csiphy1", "csiphy1_timer" },
+@@ -1110,7 +1115,9 @@
+ 	{
+ 		.regulators = {
+ 			{ .supply = "vdda-phy", .init_load_uA = 42800 },
+-			{ .supply = "vdda-pll", .init_load_uA = 13900 }
++			{ .supply = "vdda-pll", .init_load_uA = 13900 },
++			/* reference generator: otherwise only on while the DSI PHY runs */
++			{ .supply = "refgen" }
+ 		},
+ 		.clock = { "soc_ahb", "cpas_ahb",
+ 			   "csiphy2", "csiphy2_timer" },
+@@ -1136,7 +1143,7 @@
+ 			   "vfe0_cphy_rx", "csi0" },
+ 		.clock_rate = { { 0 },
+ 				{ 0 },
+-				{ 100000000, 320000000, 404000000, 480000000, 600000000 },
++				{ 0 }, /* rate is set by the VFE: a CSID must not put it back to the lowest */
+ 				{ 384000000 },
+ 				{ 19200000, 75000000, 384000000, 538666667 } },
+ 		.reg = { "csid0" },
+@@ -1155,7 +1162,7 @@
+ 			   "vfe1_cphy_rx", "csi1" },
+ 		.clock_rate = { { 0 },
+ 				{ 0 },
+-				{ 100000000, 320000000, 404000000, 480000000, 600000000 },
++				{ 0 }, /* rate is set by the VFE: a CSID must not put it back to the lowest */
+ 				{ 384000000 },
+ 				{ 19200000, 75000000, 384000000, 538666667 } },
+ 		.reg = { "csid1" },
+@@ -1174,7 +1181,7 @@
+ 			   "vfe_lite_cphy_rx", "csi2" },
+ 		.clock_rate = { { 0 },
+ 				{ 0 },
+-				{ 100000000, 320000000, 404000000, 480000000, 600000000 },
++				{ 0 }, /* rate is set by the VFE: a CSID must not put it back to the lowest */
+ 				{ 384000000 },
+ 				{ 19200000, 75000000, 384000000, 538666667 } },
+ 		.reg = { "csid2" },
+@@ -1189,6 +1196,10 @@
+ };
+ 
+ static const struct camss_subdev_resources vfe_res_670[] = {
++	/*
++	 * Slower steps exist, but leave the write master no headroom: a short
++	 * delay of the memory then overflows the RDI and stops it for good.
++	 */
+ 	/* VFE0 */
+ 	{
+ 		.regulators = {},
+@@ -1197,7 +1208,7 @@
+ 		.clock_rate = { { 0 },
+ 				{ 0 },
+ 				{ 0 },
+-				{ 100000000, 320000000, 404000000, 480000000, 600000000 },
++				{ 404000000, 480000000, 600000000 },
+ 				{ 0 } },
+ 		.reg = { "vfe0" },
+ 		.interrupt = { "vfe0" },
+@@ -1219,7 +1230,7 @@
+ 		.clock_rate = { { 0 },
+ 				{ 0 },
+ 				{ 0 },
+-				{ 100000000, 320000000, 404000000, 480000000, 600000000 },
++				{ 404000000, 480000000, 600000000 },
+ 				{ 0 } },
+ 		.reg = { "vfe1" },
+ 		.interrupt = { "vfe1" },
+@@ -1241,7 +1252,7 @@
+ 		.clock_rate = { { 0 },
+ 				{ 0 },
+ 				{ 0 },
+-				{ 100000000, 320000000, 404000000, 480000000, 600000000 } },
++				{ 404000000, 480000000, 600000000 } },
+ 		.reg = { "vfe_lite" },
+ 		.interrupt = { "vfe_lite" },
+ 		.vfe = {
+@@ -5194,7 +5205,10 @@
+ 	list_for_each_entry(sd, &v4l2_dev->subdevs, list) {
+ 		struct csiphy_device *csiphy = sd->host_priv;
+ 		struct media_entity *input, *sensor;
+-		unsigned int i;
++		struct v4l2_subdev *other;
++		unsigned int i, shared;
++		bool first;
++		u32 flags;
+ 		int ret;
+ 
+ 		if (!csiphy)
+@@ -5213,9 +5227,27 @@
+ 			return -EINVAL;
+ 		}
+ 
++		/*
++		 * Two cameras may share one CSIPHY through a switch on the
++		 * board. Their links cannot be fixed then: the first one found
++		 * starts enabled and user space picks the camera by enabling
++		 * its link.
++		 */
++		flags = MEDIA_LNK_FL_IMMUTABLE | MEDIA_LNK_FL_ENABLED;
++		shared = 0;
++		first = true;
++		list_for_each_entry(other, &v4l2_dev->subdevs, list) {
++			if (other->host_priv != csiphy)
++				continue;
++			if (other == sd)
++				first = !shared;
++			shared++;
++		}
++		if (shared > 1)
++			flags = first ? MEDIA_LNK_FL_ENABLED : 0;
++
+ 		ret = media_create_pad_link(sensor, i, input,
+-					    MSM_CSIPHY_PAD_SINK,
+-					    MEDIA_LNK_FL_IMMUTABLE | MEDIA_LNK_FL_ENABLED);
++					    MSM_CSIPHY_PAD_SINK, flags);
+ 		if (ret < 0) {
+ 			camss_link_err(camss, sensor->name, input->name, ret);
+ 			return ret;
+@@ -5297,6 +5329,25 @@
+ 	if (!camss->genpd)
+ 		return -ENODEV;
+ 
++	/* Optional: old device trees don't have it */
++	if (res->vfe_voltage) {
++		camss->cx = dev_pm_domain_attach_by_name(camss->dev, "cx");
++		if (IS_ERR(camss->cx)) {
++			ret = PTR_ERR(camss->cx);
++			camss->cx = NULL;
++			goto fail_pm;
++		}
++		if (camss->cx) {
++			camss->cx_link = device_link_add(camss->dev, camss->cx,
++							 DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
++							 DL_FLAG_RPM_ACTIVE);
++			if (!camss->cx_link) {
++				ret = -EINVAL;
++				goto fail_pm;
++			}
++		}
++	}
++
+ 	camss->genpd_link = device_link_add(camss->dev, camss->genpd,
+ 					    DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
+ 					    DL_FLAG_RPM_ACTIVE);
+@@ -5308,11 +5359,46 @@
+ 	return 0;
+ 
+ fail_pm:
++	if (camss->cx_link)
++		device_link_del(camss->cx_link);
++	if (camss->cx)
++		dev_pm_domain_detach(camss->cx, true);
+ 	dev_pm_domain_detach(camss->genpd, true);
+ 
+ 	return ret;
+ }
+ 
++/*
++ * camss_set_vfe_voltage - Ask for the VDD_CX level of a VFE clock rate
++ * @camss: CAMSS device
++ * @id: VFE number
++ * @rate: clock rate, 0 when the VFE is switched off
++ */
++int camss_set_vfe_voltage(struct camss *camss, int id, unsigned long rate)
++{
++	const struct camss_resources *res = camss->res;
++	unsigned int level = 0;
++	int i;
++
++	if (!camss->cx || id >= CAMSS_CX_USERS)
++		return 0;
++
++	if (rate) {
++		for (i = 0; i < res->vfe_voltage_num - 1; i++)
++			/* the clock can be a few Hz faster than the table says */
++			if (rate <= res->vfe_voltage[i].max_rate + 1000)
++				break;
++		level = res->vfe_voltage[i].level;
++	}
++
++	guard(mutex)(&camss->cx_lock);
++	camss->cx_level[id] = level;
++	for (i = 0; i < CAMSS_CX_USERS; i++)
++		level = max(level, camss->cx_level[i]);
++
++	return dev_pm_genpd_set_performance_state(camss->cx, level);
++}
++
+ static int camss_icc_get(struct camss *camss)
+ {
+ 	const struct resources_icc *icc_res;
+@@ -5345,6 +5431,12 @@
+ 
+ 	camss_genpd_subdevice_cleanup(camss);
+ 
++	if (camss->cx_link)
++		device_link_del(camss->cx_link);
++
++	if (camss->cx)
++		dev_pm_domain_detach(camss->cx, true);
++
+ 	if (camss->genpd_link)
+ 		device_link_del(camss->genpd_link);
+ 
+@@ -5357,6 +5449,25 @@
+  *
+  * Return 0 on success or a negative error code on failure
+  */
++/*
++ * camss_camnoc_setup - Prepare the way to the memory for the VFEs
++ * @camss: CAMSS device
++ *
++ * The values are lost when the camera block loses its power, so this is needed
++ * every time a VFE is switched on. The clocks have to be on.
++ */
++void camss_camnoc_setup(struct camss *camss)
++{
++	const struct camss_camnoc_resources *res = camss->res->camnoc_res;
++	unsigned int i;
++
++	if (!res)
++		return;
++
++	for (i = 0; i < res->qos_num; i++)
++		writel(res->qos[i].value, camss->camnoc_base + res->qos[i].offset);
++}
++
+ static int camss_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -5371,6 +5482,14 @@
+ 
+ 	atomic_set(&camss->ref_count, 0);
+ 	camss->dev = dev;
++
++	if (camss->res->camnoc_res) {
++		const struct camss_camnoc_resources *res = camss->res->camnoc_res;
++
++		camss->camnoc_base = devm_ioremap(dev, res->base, res->size);
++		if (!camss->camnoc_base)
++			return -ENOMEM;
++	}
+ 	platform_set_drvdata(pdev, camss);
+ 
+ 	camss->csiphy = devm_kcalloc(dev, camss->res->csiphy_num,
+@@ -5408,6 +5527,7 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
++	mutex_init(&camss->cx_lock);
+ 	ret = camss_configure_pd(camss);
+ 	if (ret < 0) {
+ 		dev_err(dev, "Failed to configure power domains: %d\n", ret);
+@@ -5613,11 +5733,74 @@
+ 	.vfe_num = ARRAY_SIZE(vfe_res_660),
+ };
+ 
++/*
++ * Without these votes the multimedia NoC is only clocked while something else
++ * (the display) asks for it: with the screen off no frame ever reaches memory.
++ */
++static const struct resources_icc icc_res_sdm670[] = {
++	{
++		.name = "cam_ahb",
++		.icc_bw_tbl.avg = 38400,
++		.icc_bw_tbl.peak = 76800,
++	},
++	{
++		.name = "cam_hf_0_mnoc",
++		.icc_bw_tbl.avg = 2097152,
++		.icc_bw_tbl.peak = 2097152,
++	},
++	{
++		.name = "cam_hf_1_mnoc",
++		.icc_bw_tbl.avg = 2097152,
++		.icc_bw_tbl.peak = 2097152,
++	},
++	{
++		.name = "cam_sf_0_mnoc",
++		.icc_bw_tbl.avg = 0,
++		.icc_bw_tbl.peak = 2097152,
++	},
++};
++
++/* The way of the VFEs to the memory comes first, before it is too late */
++static const struct camss_reg_value camnoc_qos_sdm670[] = {
++	/* VFE0 and VFE lite: priority by fill level, urgency, danger, safe */
++	{ 0x430, 0x66666543 },
++	{ 0x434, 0x66666666 },
++	{ 0x438, 0x3 << 4 },
++	{ 0x440, 0xffffff00 },
++	{ 0x448, 0x1 },
++	/* VFE1 */
++	{ 0x830, 0x66666543 },
++	{ 0x834, 0x66666666 },
++	{ 0x838, 0x3 << 4 },
++	{ 0x840, 0xffffff00 },
++	{ 0x848, 0x1 },
++};
++
++static const struct camss_camnoc_resources camnoc_res_sdm670 = {
++	.base = 0x0ac42000,
++	.size = 0x5000,
++	.qos = camnoc_qos_sdm670,
++	.qos_num = ARRAY_SIZE(camnoc_qos_sdm670),
++};
++
++static const struct camss_vfe_voltage vfe_voltage_sdm670[] = {
++	{ 320000000, RPMH_REGULATOR_LEVEL_LOW_SVS },
++	{ 404000000, RPMH_REGULATOR_LEVEL_SVS },
++	{ 480000000, RPMH_REGULATOR_LEVEL_SVS_L1 },
++	{ 600000000, RPMH_REGULATOR_LEVEL_NOM },
++};
++
+ static const struct camss_resources sdm670_resources = {
+ 	.version = CAMSS_845,
++	.pd_name = "top",
++	.camnoc_res = &camnoc_res_sdm670,
++	.vfe_voltage = vfe_voltage_sdm670,
++	.vfe_voltage_num = ARRAY_SIZE(vfe_voltage_sdm670),
+ 	.csiphy_res = csiphy_res_670,
+ 	.csid_res = csid_res_670,
+ 	.vfe_res = vfe_res_670,
++	.icc_res = icc_res_sdm670,
++	.icc_path_num = ARRAY_SIZE(icc_res_sdm670),
+ 	.csiphy_num = ARRAY_SIZE(csiphy_res_670),
+ 	.csid_num = ARRAY_SIZE(csid_res_670),
+ 	.vfe_num = ARRAY_SIZE(vfe_res_670),
+--- a/drivers/media/platform/qcom/camss/camss.h
++++ b/drivers/media/platform/qcom/camss/camss.h
+@@ -104,6 +104,24 @@
+ 	ICC_SM8250_COUNT = 4,
+ };
+ 
++struct camss_reg_value {
++	u32 offset;
++	u32 value;
++};
++
++struct camss_camnoc_resources {
++	phys_addr_t base;
++	size_t size;
++	const struct camss_reg_value *qos;
++	unsigned int qos_num;
++};
++
++/* The level of VDD_CX which a VFE needs up to a clock rate, lowest rate first */
++struct camss_vfe_voltage {
++	unsigned long max_rate;
++	unsigned int level;
++};
++
+ struct camss_resources {
+ 	enum camss_version version;
+ 	const char *pd_name;
+@@ -114,6 +132,9 @@
+ 	const struct camss_subdev_resources *vfe_res;
+ 	const struct resources_wrapper *csid_wrapper_res;
+ 	const struct resources_icc *icc_res;
++	const struct camss_camnoc_resources *camnoc_res;
++	const struct camss_vfe_voltage *vfe_voltage;
++	unsigned int vfe_voltage_num;
+ 	const unsigned int icc_path_num;
+ 	const unsigned int csiphy_num;
+ 	const unsigned int tpg_num;
+@@ -121,6 +142,8 @@
+ 	const unsigned int vfe_num;
+ };
+ 
++#define CAMSS_CX_USERS	8
++
+ struct camss {
+ 	struct v4l2_device v4l2_dev;
+ 	struct v4l2_async_notifier notifier;
+@@ -132,10 +155,15 @@
+ 	struct ispif_device *ispif;
+ 	struct vfe_device *vfe;
+ 	void __iomem *csid_wrapper_base;
++	void __iomem *camnoc_base;
+ 	atomic_t ref_count;
+ 	int genpd_num;
+ 	struct device *genpd;
+ 	struct device_link *genpd_link;
++	struct device *cx;
++	struct device_link *cx_link;
++	struct mutex cx_lock;		/* protects cx_level */
++	unsigned int cx_level[CAMSS_CX_USERS];
+ 	struct icc_path *icc_path[ICC_SM8250_COUNT];
+ 	const struct camss_resources *res;
+ };
+@@ -164,6 +192,8 @@
+ };
+ 
+ void camss_add_clock_margin(u64 *rate);
++void camss_camnoc_setup(struct camss *camss);
++int camss_set_vfe_voltage(struct camss *camss, int id, unsigned long rate);
+ int camss_enable_clocks(int nclocks, struct camss_clock *clock,
+ 			struct device *dev);
+ void camss_disable_clocks(int nclocks, struct camss_clock *clock);
+--- a/drivers/media/platform/qcom/camss/camss-csid.c
++++ b/drivers/media/platform/qcom/camss/camss-csid.c
+@@ -480,6 +480,14 @@
+ 		14,
+ 		1,
+ 	},
++	/* Focus detection pixels which some sensors (e.g. IMX586) send next to the image */
++	{
++		MEDIA_BUS_FMT_META_10,
++		MIPI_CSI2_DT_USER_DEFINED(4),
++		DECODE_FORMAT_UNCOMPRESSED_10_BIT,
++		10,
++		1,
++	},
+ };
+ 
+ const struct csid_formats csid_formats_4_1 = {
+--- a/drivers/media/platform/qcom/camss/camss-vfe.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe.c
+@@ -29,6 +29,7 @@
+ 
+ /* VFE reset timeout */
+ #define VFE_RESET_TIMEOUT_MS 50
++#define VFE_NEXT_SOF_MS 500
+ 
+ #define SCALER_RATIO_MAX 16
+ 
+@@ -172,6 +173,8 @@
+ 	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
+ 	{ MEDIA_BUS_FMT_Y10_2X8_PADHI_LE, 16, V4L2_PIX_FMT_Y10, 1,
+ 	  PER_PLANE_DATA(0, 1, 1, 1, 1, 16) },
++	{ MEDIA_BUS_FMT_META_10, 10, V4L2_PIX_FMT_Y10P, 1,
++	  PER_PLANE_DATA(0, 1, 1, 1, 1, 10) },
+ };
+ 
+ static const struct camss_format_info formats_pix_8x16[] = {
+@@ -814,10 +817,36 @@
+ 	struct vfe_output *output = &line->output;
+ 	unsigned long flags;
+ 	unsigned int i;
++	bool others;
++
++	mutex_lock(&vfe->stream_lock);
++	others = vfe->stream_count > 1;
++	mutex_unlock(&vfe->stream_lock);
+ 
+ 	spin_lock_irqsave(&vfe->output_lock, flags);
+ 	for (i = 0; i < output->wm_num; i++)
+ 		vfe->res->hw_ops->vfe_wm_stop(vfe, output->wm_idx[i]);
++
++	/*
++	 * The write masters go on until the next register update. If this was
++	 * the last line the VFE is reset, otherwise wait until they have
++	 * really stopped: the buffers are gone afterwards.
++	 */
++	if (others && vfe->res->hw_ops->reg_update) {
++		reinit_completion(&output->reg_update);
++		output->wait_reg_update = 1;
++		vfe->res->hw_ops->reg_update(vfe, line->id);
++		spin_unlock_irqrestore(&vfe->output_lock, flags);
++
++		if (!wait_for_completion_timeout(&output->reg_update,
++						 msecs_to_jiffies(VFE_NEXT_SOF_MS)))
++			dev_warn(vfe->camss->dev, "VFE%d line %d: no end of the stream\n",
++				 vfe->id, line->id);
++
++		spin_lock_irqsave(&vfe->output_lock, flags);
++		output->wait_reg_update = 0;
++	}
++
+ 	output->gen2.active_num = 0;
+ 	spin_unlock_irqrestore(&vfe->output_lock, flags);
+ }
+@@ -1004,6 +1033,12 @@
+ 				return -EINVAL;
+ 			}
+ 
++			ret = camss_set_vfe_voltage(vfe->camss, vfe->id, rate);
++			if (ret < 0) {
++				dev_err(dev, "no voltage for this clock rate: %d\n", ret);
++				return ret;
++			}
++
+ 			ret = clk_set_rate(clock->clk, rate);
+ 			if (ret < 0) {
+ 				dev_err(dev, "clk set rate failed: %d\n", ret);
+@@ -1102,6 +1137,8 @@
+ 		if (ret < 0)
+ 			goto error_pm_runtime_get;
+ 
++		camss_camnoc_setup(vfe->camss);
++
+ 		ret = vfe_reset(vfe);
+ 		if (ret < 0)
+ 			goto error_reset;
+@@ -1126,6 +1163,7 @@
+ 	camss_disable_clocks(vfe->nclocks, vfe->clock);
+ 
+ error_pm_runtime_get:
++	camss_set_vfe_voltage(vfe->camss, vfe->id, 0);
+ 	pm_runtime_put_sync(vfe->camss->dev);
+ error_domain_off:
+ 	vfe->res->hw_ops->pm_domain_off(vfe);
+@@ -1153,6 +1191,7 @@
+ 			vfe->res->hw_ops->vfe_halt(vfe);
+ 		}
+ 		camss_disable_clocks(vfe->nclocks, vfe->clock);
++		camss_set_vfe_voltage(vfe->camss, vfe->id, 0);
+ 		pm_runtime_put_sync(vfe->camss->dev);
+ 		vfe->res->hw_ops->pm_domain_off(vfe);
+ 	}
+--- a/drivers/media/platform/qcom/camss/camss-vfe-17x.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-17x.c
+@@ -68,6 +68,7 @@
+ #define		STATUS_0_RESET_ACK			BIT(31)
+ 
+ #define VFE_IRQ_STATUS_1				(0x070)
++#define		STATUS_1_RDI_OVERFLOW(n)		BIT((n) + 2)
+ #define		STATUS_1_VIOLATION			BIT(7)
+ #define		STATUS_1_BUS_BDG_HALT_ACK		BIT(8)
+ #define		STATUS_1_RDI_SOF(n)			BIT((n) + 27)
+@@ -352,6 +353,12 @@
+ 		vfe->isr_ops.reset_ack(vfe);
+ 
+ 	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++)
++		if (status1 & STATUS_1_RDI_OVERFLOW(i))
++			dev_err_ratelimited(vfe->camss->dev,
++					    "VFE%d RDI%d overflow\n",
++					    vfe->id, i);
++
++	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++)
+ 		if (status0 & STATUS_0_RDI_REG_UPDATE(i))
+ 			vfe->isr_ops.reg_update(vfe, i);
+ 
+--- a/drivers/media/platform/qcom/camss/camss-video.c
++++ b/drivers/media/platform/qcom/camss/camss-video.c
+@@ -7,6 +7,8 @@
+  * Copyright (c) 2013-2015, The Linux Foundation. All rights reserved.
+  * Copyright (C) 2015-2018 Linaro Ltd.
+  */
++#include <linux/mutex.h>
++#include <linux/sizes.h>
+ #include <linux/slab.h>
+ #include <media/media-entity.h>
+ #include <media/v4l2-dev.h>
+@@ -140,8 +142,14 @@
+ 
+ 	*num_planes = format->num_planes;
+ 
++	/*
++	 * Up to a full 2 MiB block of the IOMMU. Otherwise the end of the image
++	 * lies in many small pages. Looking one up can take longer than the
++	 * FIFOs of the RDIs last, for instance while the display fetches the
++	 * beginning of a frame. They overflow then and stop.
++	 */
+ 	for (i = 0; i < *num_planes; i++)
+-		sizes[i] = format->plane_fmt[i].sizeimage;
++		sizes[i] = ALIGN(format->plane_fmt[i].sizeimage, SZ_2M);
+ 
+ 	return 0;
+ }
+@@ -249,13 +257,40 @@
+ 	return ret;
+ }
+ 
++/*
++ * Several video nodes can get different data of the same sensor (image, focus
++ * detection pixels). They share everything from the CSID on, which has to be
++ * started by the first one and stopped by the last one.
++ */
++static DEFINE_MUTEX(video_shared_lock);
++
++static bool video_subdev_in_use(struct v4l2_subdev *sd)
++{
++	unsigned int i;
++
++	for (i = 0; i < sd->entity.num_pads; i++) {
++		struct media_pad *pad = &sd->entity.pads[i];
++
++		if (!(pad->flags & MEDIA_PAD_FL_SOURCE))
++			continue;
++
++		pad = media_pad_remote_pad_first(pad);
++		if (pad && is_media_entity_v4l2_subdev(pad->entity) &&
++		    media_entity_to_v4l2_subdev(pad->entity)->s_stream_enabled)
++			return true;
++	}
++
++	return false;
++}
++
+ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
+ {
+ 	struct camss_video *video = vb2_get_drv_priv(q);
+ 	struct video_device *vdev = &video->vdev;
+ 	struct media_entity *entity;
+ 	struct media_pad *pad;
+-	struct v4l2_subdev *subdev;
++	struct v4l2_subdev *subdev, *started[8];
++	unsigned int num_started = 0;
+ 	int ret;
+ 
+ 	ret = video_device_pipeline_alloc_start(vdev);
+@@ -268,6 +303,8 @@
+ 	if (ret < 0)
+ 		goto error;
+ 
++	mutex_lock(&video_shared_lock);
++
+ 	entity = &vdev->entity;
+ 	while (1) {
+ 		pad = &entity->pads[0];
+@@ -281,13 +318,28 @@
+ 		entity = pad->entity;
+ 		subdev = media_entity_to_v4l2_subdev(entity);
+ 
++		/* Another video node runs already: so does everything behind this */
++		if (subdev->s_stream_enabled)
++			break;
++
+ 		ret = v4l2_subdev_call(subdev, video, s_stream, 1);
+ 		if (ret < 0 && ret != -ENOIOCTLCMD)
+-			goto error;
++			goto stop_started;
++
++		if (num_started < ARRAY_SIZE(started))
++			started[num_started++] = subdev;
+ 	}
+ 
++	mutex_unlock(&video_shared_lock);
++
+ 	return 0;
+ 
++stop_started:
++	while (num_started--)
++		v4l2_subdev_call(started[num_started], video, s_stream, 0);
++
++	mutex_unlock(&video_shared_lock);
++
+ error:
+ 	video_device_pipeline_stop(vdev);
+ 
+@@ -306,6 +358,8 @@
+ 	struct v4l2_subdev *subdev;
+ 	int ret;
+ 
++	mutex_lock(&video_shared_lock);
++
+ 	entity = &vdev->entity;
+ 	while (1) {
+ 		pad = &entity->pads[0];
+@@ -319,14 +373,21 @@
+ 		entity = pad->entity;
+ 		subdev = media_entity_to_v4l2_subdev(entity);
+ 
++		/* Another video node still needs this and everything behind it */
++		if (video_subdev_in_use(subdev))
++			break;
++
+ 		ret = v4l2_subdev_call(subdev, video, s_stream, 0);
+ 
+ 		if (ret) {
+ 			dev_err(video->camss->dev, "Video pipeline stop failed: %d\n", ret);
++			mutex_unlock(&video_shared_lock);
+ 			return;
+ 		}
+ 	}
+ 
++	mutex_unlock(&video_shared_lock);
++
+ 	video_device_pipeline_stop(vdev);
+ 
+ 	video->ops->flush_buffers(video, VB2_BUF_STATE_ERROR);
+@@ -700,6 +761,8 @@
+ 	q = &video->vb2_q;
+ 	q->drv_priv = video;
+ 	q->mem_ops = &vb2_dma_sg_memops;
++	/* Large blocks are worth an effort, see video_queue_setup() */
++	q->gfp_flags = __GFP_RETRY_MAYFAIL;
+ 	q->ops = &msm_video_vb2_q_ops;
+ 	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+ 	q->io_modes = VB2_DMABUF | VB2_MMAP | VB2_READ;

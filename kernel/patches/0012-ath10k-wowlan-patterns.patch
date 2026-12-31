@@ -1,0 +1,540 @@
+Subject: wifi: ath10k: wake-on-WLAN patterns for the WCN3990
+
+Lets the chip stay connected during sleep and wake the phone when data for chosen connections arrives.
+
+--- a/drivers/net/wireless/ath/ath10k/wmi.c
++++ b/drivers/net/wireless/ath/ath10k/wmi.c
+@@ -8,6 +8,7 @@
+ 
+ #include <linux/skbuff.h>
+ #include <linux/ctype.h>
++#include <linux/pm_wakeup.h>
+ 
+ #include "core.h"
+ #include "htc.h"
+@@ -4673,8 +4674,16 @@
+ 		return;
+ 	}
+ 
+-	ath10k_dbg(ar, ATH10K_DBG_WMI, "wow wakeup host reason %s\n",
+-		   wow_reason(ev.wake_reason));
++	ath10k_dbg(ar, ATH10K_DBG_WMI, "wow wakeup host reason %s (%d) armed %d\n",
++		   wow_reason(ev.wake_reason), ev.wake_reason,
++		   READ_ONCE(ar->wow.armed));
++
++	/* The firmware regards the host as awake from now on and will not
++	 * signal again. If the system is still on its way into suspend, the
++	 * wakeup would be lost: abort the suspend.
++	 */
++	if (READ_ONCE(ar->wow.armed))
++		pm_wakeup_hard_event(ar->dev);
+ }
+ 
+ void ath10k_wmi_event_dcs_interference(struct ath10k *ar, struct sk_buff *skb)
+--- a/drivers/net/wireless/ath/ath10k/wmi.h
++++ b/drivers/net/wireless/ath/ath10k/wmi.h
+@@ -944,6 +944,7 @@
+ 	u32 wow_enable_disable_wake_event_cmdid;
+ 	u32 wow_enable_cmdid;
+ 	u32 wow_hostwakeup_from_sleep_cmdid;
++	u32 wow_set_action_wake_up_cmdid;
+ 	u32 rtt_measreq_cmdid;
+ 	u32 rtt_tsf_cmdid;
+ 	u32 vdev_spectral_scan_configure_cmdid;
+@@ -7060,6 +7061,8 @@
+ 	WOW_REASON_DFS_PHYERR_RADADR_EVENT,
+ 	WOW_REASON_BEACON_RECV,
+ 	WOW_REASON_CLIENT_KICKOUT_EVENT,
++	WOW_REASON_PACKET_FILTER_MATCH = 34,
++	WOW_REASON_ACTION_FRAME_RECV = 38,
+ 	WOW_REASON_DEBUG_TEST = 0xFF,
+ };
+ 
+@@ -7095,6 +7098,8 @@
+ 	C2S(WOW_REASON_DFS_PHYERR_RADADR_EVENT);
+ 	C2S(WOW_REASON_BEACON_RECV);
+ 	C2S(WOW_REASON_CLIENT_KICKOUT_EVENT);
++	C2S(WOW_REASON_PACKET_FILTER_MATCH);
++	C2S(WOW_REASON_ACTION_FRAME_RECV);
+ 	C2S(WOW_REASON_DEBUG_TEST);
+ 	default:
+ 		return NULL;
+--- a/drivers/net/wireless/ath/ath10k/wmi-ops.h
++++ b/drivers/net/wireless/ath/ath10k/wmi-ops.h
+@@ -179,6 +179,11 @@
+ 						    enum wmi_wow_wakeup_event event,
+ 						    u32 enable);
+ 	struct sk_buff *(*gen_wow_host_wakeup_ind)(struct ath10k *ar);
++	struct sk_buff *(*gen_wow_arp_ns_offload)(struct ath10k *ar,
++						   u32 vdev_id,
++						   const struct ath10k_wow_arp_ns *a);
++	struct sk_buff *(*gen_wow_ignore_action_frames)(struct ath10k *ar,
++							u32 vdev_id);
+ 	struct sk_buff *(*gen_wow_add_pattern)(struct ath10k *ar, u32 vdev_id,
+ 					       u32 pattern_id,
+ 					       const u8 *pattern,
+@@ -1422,6 +1427,42 @@
+ 	return ath10k_wmi_cmd_send(ar, skb, cmd_id);
+ }
+ 
++/* a == NULL switches the offload off */
++static inline int
++ath10k_wmi_wow_arp_ns_offload(struct ath10k *ar, u32 vdev_id,
++			      const struct ath10k_wow_arp_ns *a)
++{
++	struct sk_buff *skb;
++	u32 cmd_id;
++
++	if (!ar->wmi.ops->gen_wow_arp_ns_offload)
++		return -EOPNOTSUPP;
++
++	skb = ar->wmi.ops->gen_wow_arp_ns_offload(ar, vdev_id, a);
++	if (IS_ERR(skb))
++		return PTR_ERR(skb);
++
++	cmd_id = ar->wmi.cmd->set_arp_ns_offload_cmdid;
++	return ath10k_wmi_cmd_send(ar, skb, cmd_id);
++}
++
++static inline int
++ath10k_wmi_wow_ignore_action_frames(struct ath10k *ar, u32 vdev_id)
++{
++	struct sk_buff *skb;
++	u32 cmd_id;
++
++	if (!ar->wmi.ops->gen_wow_ignore_action_frames)
++		return -EOPNOTSUPP;
++
++	skb = ar->wmi.ops->gen_wow_ignore_action_frames(ar, vdev_id);
++	if (IS_ERR(skb))
++		return PTR_ERR(skb);
++
++	cmd_id = ar->wmi.cmd->wow_set_action_wake_up_cmdid;
++	return ath10k_wmi_cmd_send(ar, skb, cmd_id);
++}
++
+ static inline int
+ ath10k_wmi_wow_add_pattern(struct ath10k *ar, u32 vdev_id, u32 pattern_id,
+ 			   const u8 *pattern, const u8 *mask,
+--- a/drivers/net/wireless/ath/ath10k/wmi-tlv.c
++++ b/drivers/net/wireless/ath/ath10k/wmi-tlv.c
+@@ -5,6 +5,7 @@
+  * Copyright (c) 2018-2019, The Linux Foundation. All rights reserved.
+  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+  */
++#include <net/addrconf.h>
+ #include "core.h"
+ #include "debug.h"
+ #include "mac.h"
+@@ -3735,6 +3736,140 @@
+ 	return skb;
+ }
+ 
++static void *ath10k_wmi_tlv_put_ns_tuples(void *ptr,
++					  const struct ath10k_wow_arp_ns *a,
++					  int first, int n)
++{
++	struct wmi_tlv_ns_offload_tuple *ns;
++	struct wmi_tlv *tlv = ptr;
++	int i;
++
++	tlv->tag = __cpu_to_le16(WMI_TLV_TAG_ARRAY_STRUCT);
++	tlv->len = __cpu_to_le16(n * (sizeof(*tlv) + sizeof(*ns)));
++	ptr += sizeof(*tlv);
++
++	for (i = first; i < first + n; i++) {
++		tlv = ptr;
++		tlv->tag = __cpu_to_le16(WMI_TLV_TAG_STRUCT_NS_OFFLOAD_TUPLE);
++		tlv->len = __cpu_to_le16(sizeof(*ns));
++		ns = (void *)tlv->value;
++		memset(ns, 0, sizeof(*ns));
++
++		if (a && i < a->n_ipv6) {
++			struct in6_addr sol;
++
++			addrconf_addr_solict_mult(&a->ipv6[i], &sol);
++			ns->flags = __cpu_to_le32(WMI_TLV_ARP_NS_FLAG_VALID |
++						  WMI_TLV_ARP_NS_FLAG_MAC_VALID);
++			memcpy(ns->target_ipaddr[0], &a->ipv6[i], 16);
++			memcpy(ns->solicitation_ipaddr, &sol, 16);
++			ether_addr_copy(ns->target_mac.addr, a->mac);
++		}
++
++		ptr += sizeof(*tlv) + sizeof(*ns);
++	}
++
++	return ptr;
++}
++
++static struct sk_buff *
++ath10k_wmi_tlv_op_gen_wow_arp_ns_offload(struct ath10k *ar, u32 vdev_id,
++					 const struct ath10k_wow_arp_ns *a)
++{
++	struct wmi_tlv_set_arp_ns_offload_cmd *cmd;
++	struct wmi_tlv_arp_offload_tuple *arp;
++	struct wmi_tlv *tlv;
++	struct sk_buff *skb;
++	void *ptr;
++	int i, n_ext;
++	size_t len;
++
++	n_ext = a ? max(a->n_ipv6 - WMI_TLV_MAX_NS_OFFLOADS, 0) : 0;
++	len = sizeof(*tlv) + sizeof(*cmd) +
++	      sizeof(*tlv) + (WMI_TLV_MAX_NS_OFFLOADS + n_ext) *
++	      (sizeof(*tlv) + sizeof(struct wmi_tlv_ns_offload_tuple)) +
++	      sizeof(*tlv) + WMI_TLV_MAX_ARP_OFFLOADS *
++	      (sizeof(*tlv) + sizeof(*arp)) +
++	      sizeof(*tlv);
++
++	skb = ath10k_wmi_alloc_skb(ar, len);
++	if (!skb)
++		return ERR_PTR(-ENOMEM);
++
++	ptr = (void *)skb->data;
++	tlv = ptr;
++	tlv->tag = __cpu_to_le16(WMI_TLV_TAG_STRUCT_SET_ARP_NS_OFFLOAD_CMD);
++	tlv->len = __cpu_to_le16(sizeof(*cmd));
++	cmd = (void *)tlv->value;
++	cmd->flags = 0;
++	cmd->vdev_id = __cpu_to_le32(vdev_id);
++	cmd->num_ns_ext_tuples = __cpu_to_le32(n_ext);
++	ptr += sizeof(*tlv) + sizeof(*cmd);
++
++	ptr = ath10k_wmi_tlv_put_ns_tuples(ptr, a, 0, WMI_TLV_MAX_NS_OFFLOADS);
++
++	tlv = ptr;
++	tlv->tag = __cpu_to_le16(WMI_TLV_TAG_ARRAY_STRUCT);
++	tlv->len = __cpu_to_le16(WMI_TLV_MAX_ARP_OFFLOADS *
++				 (sizeof(*tlv) + sizeof(*arp)));
++	ptr += sizeof(*tlv);
++
++	for (i = 0; i < WMI_TLV_MAX_ARP_OFFLOADS; i++) {
++		tlv = ptr;
++		tlv->tag = __cpu_to_le16(WMI_TLV_TAG_STRUCT_ARP_OFFLOAD_TUPLE);
++		tlv->len = __cpu_to_le16(sizeof(*arp));
++		arp = (void *)tlv->value;
++		memset(arp, 0, sizeof(*arp));
++
++		if (a && i < a->n_ipv4) {
++			arp->flags = __cpu_to_le32(WMI_TLV_ARP_NS_FLAG_VALID);
++			memcpy(arp->target_ipaddr, &a->ipv4[i], 4);
++		}
++
++		ptr += sizeof(*tlv) + sizeof(*arp);
++	}
++
++	ath10k_wmi_tlv_put_ns_tuples(ptr, a, WMI_TLV_MAX_NS_OFFLOADS, n_ext);
++
++	ath10k_dbg(ar, ATH10K_DBG_WMI,
++		   "wmi tlv arp ns offload vdev_id %u ipv4 %d ipv6 %d\n",
++		   vdev_id, a ? a->n_ipv4 : 0, a ? a->n_ipv6 : 0);
++	return skb;
++}
++
++static struct sk_buff *
++ath10k_wmi_tlv_op_gen_wow_ignore_action_frames(struct ath10k *ar, u32 vdev_id)
++{
++	struct wmi_tlv_wow_set_action_wakeup_cmd *cmd;
++	struct wmi_tlv *tlv;
++	struct sk_buff *skb;
++	void *ptr;
++
++	skb = ath10k_wmi_alloc_skb(ar, sizeof(*tlv) + sizeof(*cmd) +
++				   sizeof(*tlv));
++	if (!skb)
++		return ERR_PTR(-ENOMEM);
++
++	ptr = (void *)skb->data;
++	tlv = ptr;
++	tlv->tag = __cpu_to_le16(WMI_TLV_TAG_STRUCT_WOW_SET_ACTION_WAKE_UP_CMD);
++	tlv->len = __cpu_to_le16(sizeof(*cmd));
++	cmd = (void *)tlv->value;
++	memset(cmd, 0, sizeof(*cmd));
++	cmd->vdev_id = __cpu_to_le32(vdev_id);
++	/* an empty category map: no action frame wakes the host */
++	cmd->operation = __cpu_to_le32(WMI_TLV_WOW_ACTION_WAKEUP_OP_SET);
++
++	ptr += sizeof(*tlv) + sizeof(*cmd);
++	tlv = ptr;
++	tlv->tag = __cpu_to_le16(WMI_TLV_TAG_ARRAY_UINT32);
++	tlv->len = __cpu_to_le16(0);
++
++	ath10k_dbg(ar, ATH10K_DBG_WMI,
++		   "wmi tlv wow ignore action frames vdev_id %u\n", vdev_id);
++	return skb;
++}
++
+ static struct sk_buff *
+ ath10k_wmi_tlv_op_gen_wow_add_pattern(struct ath10k *ar, u32 vdev_id,
+ 				      u32 pattern_id, const u8 *pattern,
+@@ -4272,6 +4407,7 @@
+ 	.wow_enable_cmdid = WMI_TLV_WOW_ENABLE_CMDID,
+ 	.wow_hostwakeup_from_sleep_cmdid =
+ 				WMI_TLV_WOW_HOSTWAKEUP_FROM_SLEEP_CMDID,
++	.wow_set_action_wake_up_cmdid = WMI_TLV_WOW_SET_ACTION_WAKE_UP_CMDID,
+ 	.rtt_measreq_cmdid = WMI_TLV_RTT_MEASREQ_CMDID,
+ 	.rtt_tsf_cmdid = WMI_TLV_RTT_TSF_CMDID,
+ 	.vdev_spectral_scan_configure_cmdid = WMI_TLV_SPECTRAL_SCAN_CONF_CMDID,
+@@ -4604,6 +4740,9 @@
+ 	.gen_wow_enable = ath10k_wmi_tlv_op_gen_wow_enable,
+ 	.gen_wow_add_wakeup_event = ath10k_wmi_tlv_op_gen_wow_add_wakeup_event,
+ 	.gen_wow_host_wakeup_ind = ath10k_wmi_tlv_gen_wow_host_wakeup_ind,
++	.gen_wow_arp_ns_offload = ath10k_wmi_tlv_op_gen_wow_arp_ns_offload,
++	.gen_wow_ignore_action_frames =
++		ath10k_wmi_tlv_op_gen_wow_ignore_action_frames,
+ 	.gen_wow_add_pattern = ath10k_wmi_tlv_op_gen_wow_add_pattern,
+ 	.gen_wow_del_pattern = ath10k_wmi_tlv_op_gen_wow_del_pattern,
+ 	.gen_wow_config_pno = ath10k_wmi_tlv_op_gen_config_pno,
+--- a/drivers/net/wireless/ath/ath10k/wmi-tlv.h
++++ b/drivers/net/wireless/ath/ath10k/wmi-tlv.h
+@@ -189,6 +189,10 @@
+ 	WMI_TLV_EXTWOW_ENABLE_CMDID,
+ 	WMI_TLV_EXTWOW_SET_APP_TYPE1_PARAMS_CMDID,
+ 	WMI_TLV_EXTWOW_SET_APP_TYPE2_PARAMS_CMDID,
++	WMI_TLV_WOW_ENABLE_ICMPV6_NA_FLT_CMDID,
++	WMI_TLV_WOW_UDP_SVC_OFLD_CMDID,
++	WMI_TLV_WOW_HOSTWAKEUP_GPIO_PIN_PATTERN_CONFIG_CMDID,
++	WMI_TLV_WOW_SET_ACTION_WAKE_UP_CMDID,
+ 	WMI_TLV_RTT_MEASREQ_CMDID = WMI_TLV_CMD(WMI_TLV_GRP_RTT),
+ 	WMI_TLV_RTT_TSF_CMDID,
+ 	WMI_TLV_SPECTRAL_SCAN_CONF_CMDID = WMI_TLV_CMD(WMI_TLV_GRP_SPECTRAL),
+@@ -2240,6 +2244,57 @@
+ 	__le32 reserved;
+ } __packed;
+ 
++#define WMI_TLV_MAX_NS_OFFLOADS 2
++#define WMI_TLV_MAX_ARP_OFFLOADS 2
++#define WMI_TLV_NS_MAX_TARGET_IPS 2
++
++#define WMI_TLV_ARP_NS_FLAG_VALID	BIT(0)
++#define WMI_TLV_ARP_NS_FLAG_MAC_VALID	BIT(1)
++
++struct wmi_tlv_arp_offload_tuple {
++	__le32 flags;
++	u8 target_ipaddr[4];
++	u8 remote_ipaddr[4];
++	struct wmi_mac_addr target_mac;
++} __packed;
++
++struct wmi_tlv_ns_offload_tuple {
++	__le32 flags;
++	u8 target_ipaddr[WMI_TLV_NS_MAX_TARGET_IPS][16];
++	u8 solicitation_ipaddr[16];
++	u8 remote_ipaddr[16];
++	struct wmi_mac_addr target_mac;
++} __packed;
++
++/* Followed by an array of WMI_TLV_MAX_NS_OFFLOADS ns tuples, an array of
++ * WMI_TLV_MAX_ARP_OFFLOADS arp tuples and an array of num_ns_ext_tuples
++ * further ns tuples.
++ */
++struct wmi_tlv_set_arp_ns_offload_cmd {
++	__le32 flags;
++	__le32 vdev_id;
++	__le32 num_ns_ext_tuples;
++} __packed;
++
++enum wmi_tlv_wow_action_wakeup_operation {
++	WMI_TLV_WOW_ACTION_WAKEUP_OP_RESET = 0,
++	WMI_TLV_WOW_ACTION_WAKEUP_OP_SET,
++	WMI_TLV_WOW_ACTION_WAKEUP_OP_ADD_SET,
++	WMI_TLV_WOW_ACTION_WAKEUP_OP_DELETE_SET,
++};
++
++#define WMI_TLV_WOW_ACTION_CATEGORY_WORDS 8
++
++/* Which categories of received action frames wake the host, one bit per
++ * category. Followed by an array of u32 (may be empty) with bitmaps of the
++ * action codes to ignore.
++ */
++struct wmi_tlv_wow_set_action_wakeup_cmd {
++	__le32 vdev_id;
++	__le32 operation;
++	__le32 action_category_map[WMI_TLV_WOW_ACTION_CATEGORY_WORDS];
++} __packed;
++
+ struct wmi_tlv_wow_event_info {
+ 	__le32 vdev_id;
+ 	__le32 flag;
+--- a/drivers/net/wireless/ath/ath10k/wow.c
++++ b/drivers/net/wireless/ath/ath10k/wow.c
+@@ -7,6 +7,9 @@
+ 
+ #include "mac.h"
+ 
++#include <linux/module.h>
++#include <net/addrconf.h>
++#include <net/if_inet6.h>
+ #include <net/mac80211.h>
+ #include "hif.h"
+ #include "core.h"
+@@ -294,6 +297,14 @@
+ 			__set_bit(WOW_CSA_IE_EVENT, &wow_mask);
+ 		}
+ 
++		/* By default the firmware also wakes the host for every action
++		 * frame, e.g. the block ack setup of the access point.
++		 */
++		ret = ath10k_wmi_wow_ignore_action_frames(ar, arvif->vdev_id);
++		if (ret && ret != -EOPNOTSUPP)
++			ath10k_warn(ar, "failed to ignore action frames in wow on vdev %i: %d\n",
++				    arvif->vdev_id, ret);
++
+ 		if (wowlan->magic_pkt)
+ 			__set_bit(WOW_MAGIC_PKT_RECVD_EVENT, &wow_mask);
+ 
+@@ -448,6 +459,85 @@
+ 	return 0;
+ }
+ 
++static bool ath10k_wow_arp_offload = true;
++module_param_named(wow_arp_offload, ath10k_wow_arp_offload, bool, 0644);
++MODULE_PARM_DESC(wow_arp_offload,
++		 "Let the firmware answer ARP and IPv6 neighbour solicitations while suspended");
++
++static void ath10k_wow_get_ipv6(struct ath10k_vif *arvif,
++				struct ath10k_wow_arp_ns *a)
++{
++#if IS_ENABLED(CONFIG_IPV6)
++	struct wireless_dev *wdev = ieee80211_vif_to_wdev(arvif->vif);
++	struct inet6_ifaddr *ifa;
++	struct inet6_dev *idev;
++	int pass;
++
++	if (!wdev || !wdev->netdev)
++		return;
++
++	idev = in6_dev_get(wdev->netdev);
++	if (!idev)
++		return;
++
++	/* global addresses first, the firmware has a limited number of slots */
++	read_lock_bh(&idev->lock);
++	for (pass = 0; pass < 2; pass++) {
++		list_for_each_entry(ifa, &idev->addr_list, if_list) {
++			bool ll = ipv6_addr_type(&ifa->addr) &
++				  IPV6_ADDR_LINKLOCAL;
++
++			if (ll != !!pass || a->n_ipv6 >= ATH10K_WOW_MAX_IPV6 ||
++			    (ifa->flags & (IFA_F_DADFAILED | IFA_F_TENTATIVE)))
++				continue;
++			a->ipv6[a->n_ipv6++] = ifa->addr;
++		}
++	}
++	read_unlock_bh(&idev->lock);
++
++	in6_dev_put(idev);
++#endif
++}
++
++/* The access point and other stations ask for our addresses from time to
++ * time. Let the firmware answer, or they either wake the host or give up on
++ * us. Failure is not fatal: wakeups by patterns still work.
++ */
++static void ath10k_wow_arp_ns_offload(struct ath10k *ar, bool enable)
++{
++	struct ath10k_vif *arvif;
++	int ret;
++
++	lockdep_assert_held(&ar->conf_mutex);
++
++	if (!test_bit(WMI_SERVICE_ARPNS_OFFLOAD, ar->wmi.svc_map))
++		return;
++
++	list_for_each_entry(arvif, &ar->arvifs, list) {
++		struct ieee80211_vif_cfg *cfg = &arvif->vif->cfg;
++		struct ath10k_wow_arp_ns a = {};
++
++		if (arvif->vdev_type != WMI_VDEV_TYPE_STA || !cfg->assoc)
++			continue;
++
++		if (enable) {
++			ether_addr_copy(a.mac, arvif->vif->addr);
++			a.n_ipv4 = min_t(int, cfg->arp_addr_cnt,
++					 ATH10K_WOW_MAX_IPV4);
++			memcpy(a.ipv4, cfg->arp_addr_list,
++			       a.n_ipv4 * sizeof(a.ipv4[0]));
++			ath10k_wow_get_ipv6(arvif, &a);
++		}
++
++		ret = ath10k_wmi_wow_arp_ns_offload(ar, arvif->vdev_id,
++						    enable ? &a : NULL);
++		if (ret && ret != -EOPNOTSUPP)
++			ath10k_warn(ar, "failed to %s arp offload on vdev %i: %d\n",
++				    enable ? "enable" : "disable",
++				    arvif->vdev_id, ret);
++	}
++}
++
+ static int ath10k_wow_enable(struct ath10k *ar)
+ {
+ 	int ret;
+@@ -523,8 +613,12 @@
+ 		goto cleanup;
+ 	}
+ 
++	if (ath10k_wow_arp_offload)
++		ath10k_wow_arp_ns_offload(ar, true);
++
+ 	ath10k_mac_wait_tx_complete(ar);
+ 
++	WRITE_ONCE(ar->wow.armed, true);
+ 	ret = ath10k_wow_enable(ar);
+ 	if (ret) {
+ 		ath10k_warn(ar, "failed to start wow: %d\n", ret);
+@@ -540,9 +634,12 @@
+ 	goto exit;
+ 
+ wakeup:
++	WRITE_ONCE(ar->wow.armed, false);
+ 	ath10k_wow_wakeup(ar);
+ 
+ cleanup:
++	WRITE_ONCE(ar->wow.armed, false);
++	ath10k_wow_arp_ns_offload(ar, false);
+ 	ath10k_wow_cleanup(ar);
+ 
+ exit:
+@@ -581,10 +678,13 @@
+ 		goto exit;
+ 	}
+ 
++	WRITE_ONCE(ar->wow.armed, false);
+ 	ret = ath10k_wow_wakeup(ar);
+ 	if (ret)
+ 		ath10k_warn(ar, "failed to wakeup from wow: %d\n", ret);
+ 
++	ath10k_wow_arp_ns_offload(ar, false);
++
+ 	ret = ath10k_wow_nlo_cleanup(ar);
+ 	if (ret)
+ 		ath10k_warn(ar, "failed to cleanup nlo: %d\n", ret);
+--- a/drivers/net/wireless/ath/ath10k/wow.h
++++ b/drivers/net/wireless/ath/ath10k/wow.h
+@@ -5,9 +5,26 @@
+ #ifndef _WOW_H_
+ #define _WOW_H_
+ 
++#include <linux/if_ether.h>
++#include <linux/in6.h>
++
++#define ATH10K_WOW_MAX_IPV4 2
++#define ATH10K_WOW_MAX_IPV6 8
++
++/* addresses the firmware answers ARP and neighbour solicitations for */
++struct ath10k_wow_arp_ns {
++	u8 mac[ETH_ALEN];
++	int n_ipv4;
++	int n_ipv6;
++	__be32 ipv4[ATH10K_WOW_MAX_IPV4];
++	struct in6_addr ipv6[ATH10K_WOW_MAX_IPV6];
++};
++
+ struct ath10k_wow {
+ 	u32 max_num_patterns;
+ 	struct completion wakeup_completed;
++	/* the firmware may signal a wakeup at any time */
++	bool armed;
+ 	struct wiphy_wowlan_support wowlan_support;
+ };
+ 

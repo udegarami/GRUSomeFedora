@@ -1,0 +1,238 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Icons of the apps in one style, as an icon theme in ~/.local/share/icons
+
+  grus-icons symbols   white symbols on dark tiles (the symbols the apps bring for GNOME)
+  grus-icons dots      the same symbols made of dots
+  grus-icons light     dark symbols on light tiles
+  grus-icons filter    the original icons in grey
+  grus-icons soft      dark symbols on round-cornered tiles in the soft colours of the look; apps without a symbol keep their own colours
+  grus-icons off       the original icons
+  grus-icons           update after apps were installed or removed
+An app without a symbol gets its own icon in grey, with "dots" its own icon made of dots. Further symbols: /usr/share/grus-icons/symbols/ICON.svg, or ICON.name with the name of an icon."""
+import io, json, math, os, shutil, sys, zlib
+# The list of apps must not depend on who starts this: a shell without the session's environment (ssh, a timer)
+# doesn't know the flatpak apps, and their icons were then removed from the theme as "apps that are gone".
+_dirs = [d for d in os.environ.get('XDG_DATA_DIRS', '').split(':') if d] or ['/usr/local/share', '/usr/share']
+for _d in (os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'), 'flatpak/exports/share'), '/var/lib/flatpak/exports/share'):
+    if _d not in _dirs: _dirs.insert(0, _d)
+os.environ['XDG_DATA_DIRS'] = ':'.join(_dirs)
+os.environ.setdefault('XDG_CURRENT_DESKTOP', 'Phosh:GNOME')     # apps that only show in GNOME (Settings) count as well
+import cairo, gi
+gi.require_version('GdkPixbuf', '2.0')
+from gi.repository import Gio, GdkPixbuf, GLib
+SIZE, STYLES, VERSION = 384, ('symbols', 'dots', 'light', 'filter', 'soft'), 3
+DATA = GLib.get_user_data_dir(); THEMES = os.path.join(DATA, 'icons'); STATE = os.path.join(THEMES, 'grus-icons.json')
+BASES = [THEMES, os.path.join(DATA, 'flatpak/exports/share/icons'), '/var/lib/flatpak/exports/share/icons', '/usr/local/share/icons', '/usr/share/icons']
+OWN = os.environ.get('GRUS_ICONS_SYMBOLS', '/usr/share/grus-icons/symbols')
+settings = Gio.Settings.new('org.gnome.desktop.interface')
+folder = lambda style: os.path.join(THEMES, 'Grus-' + style)
+
+def find(name, symbolic=False):
+    """The best file of an icon in the usual themes"""
+    if name.startswith('/'): return name if os.path.exists(name) else None
+    for base in BASES:
+        for theme in ('hicolor', 'Adwaita', 'AdwaitaLegacy'):
+            top = os.path.join(base, theme)
+            if not os.path.isdir(top): continue
+            size = lambda d: -10000 if d == 'scalable' else -int(d.split('x')[0]) if d[0].isdigit() and '@' not in d else 0
+            for d in ['symbolic', 'scalable'] if symbolic else sorted((d for d in os.listdir(top) if d[0].isdigit() or d == 'scalable'), key=size):
+                for sub in sorted(os.listdir(os.path.join(top, d))) if os.path.isdir(os.path.join(top, d)) else ():
+                    for end in ('.svg', '.png'):
+                        p = os.path.join(top, d, sub, name + end)
+                        if os.path.exists(p): return p
+    for end in ('.svg', '.png'):
+        p = '/usr/share/pixmaps/' + name + end
+        if not symbolic and os.path.exists(p): return p
+    return None
+
+def symbol_of(name):
+    p = os.path.join(OWN, name + '.svg')
+    if os.path.exists(p): return p
+    if os.path.exists(p[:-4] + '.name'): return find(open(p[:-4] + '.name').read().strip(), True)
+    return find(name + '-symbolic', True)
+
+def load(path, size):
+    """Rows of red, green, blue, alpha; the picture fills a square"""
+    b = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, size, size, True)
+    if not b.get_has_alpha(): b = b.add_alpha(False, 0, 0, 0)
+    w, h, st, px = b.get_width(), b.get_height(), b.get_rowstride(), bytes(b.get_pixels())
+    return w, h, [px[y * st:y * st + w * 4] for y in range(h)]
+
+def mask(path, want):
+    """The drawing of a symbol without the space around it, want pixels large, as a mask"""
+    w, h, rows = load(path, 256); a = [r[3::4] for r in rows]; ys = [y for y in range(h) if max(a[y]) > 8]; cols = [max(c) for c in zip(*a)]; xs = [x for x in range(w) if cols[x] > 8]
+    if not ys: raise ValueError('empty')
+    part = max(xs[-1] - xs[0] + 1, ys[-1] - ys[0] + 1) / 256; mx, my = (xs[0] + xs[-1] + 1) / 512, (ys[0] + ys[-1] + 1) / 512
+    n = max(int(want / part), 8); w, h, rows = load(path, n); st = cairo.ImageSurface.format_stride_for_width(cairo.FORMAT_A8, w)
+    s = cairo.ImageSurface.create_for_data(bytearray(b''.join(r[3::4].ljust(st, b'\0') for r in rows)), cairo.FORMAT_A8, w, h, st)
+    return s, mx * n, my * n
+
+def grey(path, want):
+    w, h, rows = load(path, want); lum = [[(r[i] * 77 + r[i + 1] * 150 + r[i + 2] * 29) >> 8 for i in range(0, w * 4, 4)] for r in rows]; al = [r[3::4] for r in rows]
+    v = sorted(l for lr, ar in zip(lum, al) for l, a in zip(lr, ar) if a > 127) or [0, 255]; lo, hi = v[len(v) * 3 // 100], v[len(v) * 97 // 100]; k = max(hi - lo, 40)
+    tab = [round(min(max((i - lo) / k, 0), 1) ** .9 * 215 + 40) for i in range(256)]; st = cairo.ImageSurface.format_stride_for_width(cairo.FORMAT_ARGB32, w); out = bytearray(st * h)
+    for y in range(h):
+        o = y * st
+        for l, a in zip(lum[y], al[y]): p = tab[l] * a // 255; out[o:o + 4] = bytes((p, p, p, a)); o += 4
+    return cairo.ImageSurface.create_for_data(out, cairo.FORMAT_ARGB32, w, h, st), w, h
+
+def cells(path, n):
+    """The picture without the space around it as n x n cells of (alpha, red, green, blue), each 0..1"""
+    w, h, rows = load(path, 4 * n); a = [r[3::4] for r in rows]; ys = [y for y in range(h) if max(a[y]) > 8]; cols = [max(c) for c in zip(*a)]; xs = [x for x in range(w) if cols[x] > 8]
+    if not ys: raise ValueError('empty')
+    side = max(xs[-1] - xs[0] + 1, ys[-1] - ys[0] + 1); x0, y0, k = (xs[0] + xs[-1] + 1 - side) / 2, (ys[0] + ys[-1] + 1 - side) / 2, side / n; out = []
+    for j in range(n):
+        vs = [v for v in range(int(y0 + j * k), max(int(y0 + (j + 1) * k), int(y0 + j * k) + 1)) if 0 <= v < h]; row = []
+        for i in range(n):
+            us = range(int(x0 + i * k), max(int(x0 + (i + 1) * k), int(x0 + i * k) + 1)); sa = sr = sg = sb = cnt = 0
+            for v in vs:
+                r = rows[v]
+                for u in us:
+                    cnt += 1
+                    if 0 <= u < w: al = r[u * 4 + 3]; sa += al; sr += r[u * 4] * al; sg += r[u * 4 + 1] * al; sb += r[u * 4 + 2] * al
+            row.append((sa / 255 / max(cnt, 1), sr / sa / 255, sg / sa / 255, sb / sa / 255) if sa else (0, 0, 0, 0))
+        out.append(row)
+    return out
+
+def halftone(path, n):
+    """The filter: any icon as n x n dot sizes (0..1). A logo on a plain tile loses the tile and fills the grid; other
+    pictures keep their outline in small dots and show their light parts (on a white tile: the coloured parts) in large ones."""
+    f = 3 * n; c = cells(path, f); solid = lambda i, j: 0 <= i < f and 0 <= j < f and c[j][i][0] > .5; lum = lambda q: .3 * q[1] + .59 * q[2] + .11 * q[3]
+    op = [(i, j) for j in range(f) for i in range(f) if solid(i, j)]
+    if not op: raise ValueError('empty')
+    rim = [(i, j) for i, j in op if not (solid(i - 1, j) and solid(i + 1, j) and solid(i, j - 1) and solid(i, j + 1))]; rims = set(rim); inner = [q for q in op if q not in rims]
+    val = [[0.0] * f for _ in range(f)]; fig = []; tile = bool(inner) and len(op) > .5 * f * f
+    if tile:
+        # the tile's colour at each place: what the rim around it looks like, the nearest part counts most
+        near = rim[::max(len(rim) // 90, 1)]; d = {}
+        for i, j in inner:
+            sw = sr = sg = sb = 0
+            for u, v in near: wgt = 1 / ((u - i) ** 2 + (v - j) ** 2) ** 1.5; q = c[v][u]; sw += wgt; sr += wgt * q[1]; sg += wgt * q[2]; sb += wgt * q[3]
+            q = c[j][i]; d[i, j] = max(abs(q[1] - sr / sw), abs(q[2] - sg / sw), abs(q[3] - sb / sw))
+        top = sorted(d.values())[len(d) * 97 // 100]; cut = max(.16, .45 * top); part = sum(v > cut for v in d.values()) / len(d)
+        # a logo in one colour gives two kinds of places and little in between, a painting gives all shades
+        mid = sum(.25 * top < v < .7 * top for v in d.values()) / max(sum(v >= .7 * top for v in d.values()), 1)
+        if os.environ.get('GRUS_ICONS_DEBUG'): print(f'{os.path.basename(path)}: solid {len(op) / f / f:.2f}, strongest difference {top:.2f}, share that differs {part:.3f}, in between {mid:.2f}', file=sys.stderr)
+        if top > .16 and .025 <= part <= .6 and mid < .7:
+            fig = [q for q, v in d.items() if v > cut]
+            for (i, j), v in d.items(): val[j][i] = min(max((v - cut * .6) / (top - cut * .6), 0), 1)
+        else:
+            # a logo cut out of the tile: holes that have no way out
+            out, todo = set(), [(i, j) for i in range(f) for j in (0, f - 1) if not solid(i, j)] + [(i, j) for j in range(f) for i in (0, f - 1) if not solid(i, j)]
+            while todo:
+                q = todo.pop()
+                if q in out or not (0 <= q[0] < f and 0 <= q[1] < f) or solid(*q): continue
+                out.add(q); todo += [(q[0] - 1, q[1]), (q[0] + 1, q[1]), (q[0], q[1] - 1), (q[0], q[1] + 1)]
+            holes = [(i, j) for j in range(f) for i in range(f) if c[j][i][0] < .3 and (i, j) not in out]
+            if .02 * f * f <= len(holes) <= .45 * f * f:
+                fig = holes
+                for i, j in holes: val[j][i] = 1.0
+    if not fig:
+        # two tones. On a white or grey tile the figure is what has colour or is dark, else it is what is light.
+        rl = sum(lum(c[j][i]) for i, j in rim) / len(rim); rs = sum(max(c[j][i][1:]) - min(c[j][i][1:]) for i, j in rim) / len(rim); paper = tile and rs < .2 and rl > .6
+        sig = {(i, j): (max(1 - lum(c[j][i]), max(c[j][i][1:]) - min(c[j][i][1:])) if paper else lum(c[j][i])) for i, j in op}
+        v = sorted(sig.values()); lo, hi = v[len(v) * 3 // 100], v[len(v) * 97 // 100]; k = max(hi - lo, .2); sig = {q: min(max((x - lo) / k, 0), 1) for q, x in sig.items()}
+        # the cut between the two tones that separates them best
+        hist = [0] * 32
+        for x in sig.values(): hist[min(int(x * 32), 31)] += 1
+        best, t, tot, s1 = -1, .5, len(sig), sum(i * h for i, h in enumerate(hist)); n0 = s0 = 0
+        for i in range(31):
+            n0 += hist[i]; s0 += i * hist[i]
+            if 0 < n0 < tot and (s0 / n0 - (s1 - s0) / (tot - n0)) ** 2 * n0 * (tot - n0) > best: best, t = (s0 / n0 - (s1 - s0) / (tot - n0)) ** 2 * n0 * (tot - n0), (i + 1) / 32
+        if hi - lo < .12: t = -1          # one tone only: all of it
+        low = 0 if paper else .14       # a white tile goes, as a plain one does
+        for (i, j), x in sig.items(): val[j][i] = c[j][i][0] * (low + (1 - low) * min(max((x - t) / .12 + .5, 0), 1))
+        fig = [q for q, x in sig.items() if x > t] if paper else []
+    x0, y0, side = 0, 0, f
+    if fig:
+        xs, ys = [i for i, j in fig], [j for i, j in fig]; side = max(max(xs) - min(xs), max(ys) - min(ys)) + 1; side += max(n - side, 0)
+        x0, y0 = (min(xs) + max(xs) + 1 - side) / 2, (min(ys) + max(ys) + 1 - side) / 2
+    k = side / n; out = []
+    for j in range(n):
+        row = []
+        for i in range(n):
+            vs = [v for v in range(int(y0 + j * k), max(int(y0 + (j + 1) * k), int(y0 + j * k) + 1))]; us = [u for u in range(int(x0 + i * k), max(int(x0 + (i + 1) * k), int(x0 + i * k) + 1))]
+            row.append(sum(val[v][u] for v in vs for u in us if 0 <= u < f and 0 <= v < f) / max(len(vs) * len(us), 1))
+        out.append(row)
+    # thin lines fill only a part of their cells
+    v = sorted(x for row in out for x in row if x > .05); top = v[len(v) * 9 // 10] if v else 1
+    return [[min(x / max(top, .2), 1) for x in row] for row in out]
+
+# Tile and drawing colour for the "soft" style. The look can bring its own in ~/.config/grus/look.json: {"soft": [[tile, ink], ...]}
+SOFT = (('#b9f3c9', '#05351a'), ('#ffe7a3', '#3b2f00'), ('#a6efe6', '#04332e'), ('#cfe0ff', '#0a2a6b'))
+def soft_pairs():
+    try: p = tuple((str(a), str(b)) for a, b in json.load(open(os.path.join(GLib.get_user_config_dir(), 'grus/look.json')))['soft']); [rgb(x) for q in p for x in q]; return p or SOFT
+    except (OSError, ValueError, KeyError, TypeError): return SOFT
+rgb = lambda h: tuple(int(h[i:i + 2], 16) / 255 for i in (1, 3, 5))
+
+def colour(path, want):
+    """The icon as it is, want pixels large"""
+    ok, png = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, want, want, True).save_to_bufferv('png', [], [])
+    return cairo.ImageSurface.create_from_png(io.BytesIO(png))
+
+def draw_soft(c, name, icon, sym, pairs):
+    a, b, k, m = 2, SIZE - 2, SIZE * .3, SIZE / 2
+    c.new_sub_path(); c.arc(b - k, a + k, k, -math.pi / 2, 0); c.arc(b - k, b - k, k, 0, math.pi / 2); c.arc(a + k, b - k, k, math.pi / 2, math.pi); c.arc(a + k, a + k, k, math.pi, 1.5 * math.pi); c.close_path()
+    if sym:
+        tile, ink = pairs[zlib.crc32(name.encode()) % len(pairs)]; c.set_source_rgb(*rgb(tile)); c.fill(); c.set_source_rgb(*rgb(ink)); g, x, y = mask(sym, SIZE * .46); c.mask_surface(g, m - x, m - y); return
+    # No symbol: the app's own colours. An icon that is a filled tile itself takes the whole shape, a free drawing sits on a light tile.
+    w, h, rows = load(icon, 32); filled = sum(v > 200 for r in rows for v in r[3::4]) > .8 * w * h
+    c.set_source_rgb(.96, .965, .975); c.fill_preserve(); c.clip(); g = colour(icon, int(SIZE * (1.04 if filled else .66)))
+    c.set_source_surface(g, (SIZE - g.get_width()) / 2, (SIZE - g.get_height()) / 2); c.paint()
+
+def draw(style, icon, sym, target, name='', pairs=SOFT):
+    s = cairo.ImageSurface(cairo.FORMAT_ARGB32, SIZE, SIZE); c = cairo.Context(s); m = SIZE / 2; light = style == 'light' and sym
+    if style == 'soft':
+        draw_soft(c, name, icon, sym, pairs); s.write_to_png(target + '.new'); os.replace(target + '.new', target); return
+    c.arc(m, m, m - 2, 0, 2 * math.pi); c.set_source_rgb(*(.94,) * 3 if light else (.094, .098, .106)); c.fill(); c.set_source_rgb(*(.08,) * 3 if light else (1, 1, 1))
+    if style == 'dots' and not sym:
+        n = 19; p = SIZE * .66 / n; o = (SIZE - p * n) / 2
+        for j, row in enumerate(halftone(icon, n)):
+            for i, a in enumerate(row):
+                if a > .12: c.arc(o + (i + .5) * p, o + (j + .5) * p, p * .46 * min(1, .22 + .82 * a), 0, 2 * math.pi); c.fill()
+    elif style == 'filter' or not sym:
+        g, w, h = grey(icon, int(SIZE * .72)); c.set_source_surface(g, (SIZE - w) // 2, (SIZE - h) // 2); c.paint()
+    elif style == 'dots':
+        n = 19; g, x, y = mask(sym, n * 8); w, h, st, d = g.get_width(), g.get_height(), g.get_stride(), bytes(g.get_data()); p = SIZE * .66 / n; o = (SIZE - p * n) / 2; x0, y0 = int(x - n * 4), int(y - n * 4)
+        for j in range(n):
+            for i in range(n):
+                a = sum(d[v * st + u] for v in range(y0 + j * 8, y0 + j * 8 + 8) for u in range(x0 + i * 8, x0 + i * 8 + 8) if 0 <= u < w and 0 <= v < h) / 64 / 255
+                if a > .3: c.arc(o + (i + .5) * p, o + (j + .5) * p, p * .46 * min(1, .55 + .5 * a), 0, 2 * math.pi); c.fill()
+    else: g, x, y = mask(sym, SIZE * .5); c.mask_surface(g, m - x, m - y)
+    s.write_to_png(target + '.new'); os.replace(target + '.new', target)
+
+def make(style):
+    top = folder(style); apps = os.path.join(top, '384x384/apps'); os.makedirs(apps, exist_ok=True)
+    with open(os.path.join(top, 'index.theme'), 'w') as f: f.write(f'[Icon Theme]\nName=Grus {style}\nComment=Made by grus-icons\nInherits=Adwaita,hicolor\nDirectories=384x384/apps\n\n[384x384/apps]\nSize=384\nMinSize=16\nMaxSize=512\nType=Scalable\nContext=Applications\n')
+    try: old = json.load(open(os.path.join(top, 'made.json')))
+    except (OSError, ValueError): old = {}
+    new, count = {}, 0; pairs = soft_pairs() if style == 'soft' else None
+    for a in Gio.AppInfo.get_all():
+        i = a.get_icon()
+        if not a.should_show() or not isinstance(i, Gio.ThemedIcon): continue
+        name = i.get_names()[0]; icon, sym = find(name), symbol_of(name)
+        if name in new or '/' in name or name.endswith('-symbolic') or not (icon or sym): continue
+        stamp = [VERSION, icon, sym, *(os.stat(p).st_mtime if p else 0 for p in (icon, sym))] + ([list(map(list, pairs))] if pairs else []); target = os.path.join(apps, name + '.png')
+        if old.get(name) != stamp or not os.path.exists(target):
+            try: draw(style, icon or sym, sym, target, name, pairs or SOFT); count += 1
+            except (GLib.Error, OSError, ValueError, cairo.Error) as e: print(f'{name}: {e}', file=sys.stderr); continue
+        new[name] = stamp
+    for f in os.listdir(apps):
+        if f[:-4] not in new: os.unlink(os.path.join(apps, f)); count += 1
+    json.dump(new, open(os.path.join(top, 'made.json'), 'w')); os.utime(top); return len(new), count
+
+def main():
+    now = settings.get_string('icon-theme'); now = now[5:] if now.startswith('Grus-') and now[5:] in STYLES else None; want = sys.argv[1] if len(sys.argv) > 1 else None
+    if want == 'off':
+        settings.set_string('icon-theme', settings.get_default_value('icon-theme').get_string()) if now else None; Gio.Settings.sync(); return 0
+    if want not in (None, 'only') + STYLES: print(__doc__); return 2
+    if want == 'only': print(*make(sys.argv[2])); return 0          # make the theme, don't switch
+    style = want or now
+    if not style: return 0
+    n, changed = make(style); print(f'{style}: {n} apps, {changed} changed')
+    if now != style: settings.set_string('icon-theme', 'Grus-' + style); Gio.Settings.sync()
+    elif changed:           # running programs look at a theme again when it is another one for a moment
+        settings.set_string('icon-theme', 'Adwaita'); Gio.Settings.sync(); GLib.usleep(300000); settings.set_string('icon-theme', 'Grus-' + style); Gio.Settings.sync()
+    return 0
+if __name__ == '__main__': sys.exit(main())

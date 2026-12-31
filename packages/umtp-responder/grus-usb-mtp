@@ -1,0 +1,80 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Files over USB as with an Android phone: the person's folders show up on the computer as one MTP device ("Mi 9 SE"),
+# next to the USB network. Readable only while the phone is unlocked.
+#   grus-usb-mtp run    set up and serve (the service)
+#   grus-usb-mtp stop   take MTP out of the USB device again
+#   grus-usb-mtp watch  lock and unlock with the screen (second service)
+G=/sys/kernel/config/usb_gadget/g1; F=$G/functions/ffs.mtp; R=/run/grus-mtp; E=/dev/ffs-mtp
+H=$(getent passwd 1000 | cut -d: -f6); I=$(id -u 1000 2>/dev/null)
+# The folder shown to the computer has to lie on the disk that holds the person's files: the computer asks it for the free space.
+V=/var/lib/grus-mtp/view; [ -n "$H" ] && [ "$(stat -c %d /var/lib 2>/dev/null)" != "$(stat -c %d "$H" 2>/dev/null)" ] && V=$(dirname "$H")/.grus-mtp-view
+
+rebind() { # change what the USB device consists of: the link to the computer drops for a moment
+  local udc; udc=$(cat $G/UDC); [ -n "$udc" ] || udc=$(ls /sys/class/udc | head -n 1)
+  echo "" > $G/UDC 2>/dev/null; "$@"; echo "$udc" > $G/UDC
+}
+
+view() { # one folder that holds the person's folders and nothing else of their home
+  mkdir -p $R "$V"; local d n
+  for d in $( (cat "$H/.config/user-dirs.dirs" 2>/dev/null; printf 'X="$HOME/Pictures"\nX="$HOME/Videos"\nX="$HOME/Music"\nX="$HOME/Documents"\nX="$HOME/Downloads"\n') | sed -n 's/^[A-Z_]*="\$HOME\/\([^"/]*\)"$/\1/p' | sort -u); do
+    case "$d" in Desktop|Templates|Public) continue;; esac
+    [ -d "$H/$d" ] || continue; n="$V/$d"; mkdir -p "$n"; mountpoint -q "$n" || mount --bind "$H/$d" "$n"
+  done
+}
+
+case "$1" in
+run)
+  [ -d $G ] && [ -n "$H" ] || { echo "no USB device set up, or no user"; exit 1; }
+  [ -e $R/failed ] && { echo "MTP did not fit into the USB device earlier; left out until the next start of the phone"; exit 0; }
+  view
+  cat > $R/umtprd.conf <<C
+loop_on_disconnect 1
+umask 022
+storage "$V" "Mi 9 SE" "rw,locked,uid=$I,gid=$I"
+manufacturer "Xiaomi"
+product "Mi 9 SE"
+serial "grus"
+firmware_version "Fedora"
+mtp_extensions "microsoft.com: 1.0; android.com: 1.0;"
+interface "MTP"
+usb_vendor_id 0x1D6B
+usb_product_id 0x0104
+usb_class 0x6
+usb_subclass 0x1
+usb_protocol 0x1
+usb_dev_version 0x3008
+usb_functionfs_mode 0x1
+usb_dev_path "$E/ep0"
+usb_epin_path "$E/ep1"
+usb_epout_path "$E/ep2"
+usb_epint_path "$E/ep3"
+usb_max_packet_size 0x200
+C
+  [ -d $F ] || mkdir $F || exit 1
+  mkdir -p $E; mountpoint -q $E || mount -t functionfs mtp $E || exit 1
+  /usr/bin/umtprd -conf $R/umtprd.conf & P=$!
+  for i in $(seq 50); do [ -e $E/ep1 ] && break; sleep 0.1; done
+  [ -e $E/ep1 ] || { echo "the MTP program did not come up"; kill $P; exit 1; }
+  add() { ln -s $F $G/configs/c.1/; echo "Mi 9 SE" > $G/strings/0x409/product; } # the name the computer shows for the phone
+  if [ ! -e $G/configs/c.1/ffs.mtp ] && ! rebind add; then
+    # the USB device did not come back with MTP in it: take MTP out again so the USB network lives, and do not try again (each try cuts the link)
+    rm -f $G/configs/c.1/ffs.mtp; rebind true; touch $R/failed; kill $P; echo "MTP does not fit into the USB device; left out"; exit 0
+  fi
+  wait $P ;;
+stop)
+  [ -e $G/configs/c.1/ffs.mtp ] && rebind rm $G/configs/c.1/ffs.mtp
+  pkill -x umtprd; sleep 0.3; mountpoint -q $E && umount $E; [ -d $F ] && rmdir $F
+  for n in "$V"/*; do mountpoint -q "$n" && umount "$n" && rmdir "$n"; done; true ;;
+watch)
+  state() {
+    local s
+    for s in $(loginctl list-sessions --no-legend | awk '$4=="seat0" {print $1}'); do
+      [ "$(loginctl show-session $s -p Class --value)" = user ] && [ "$(loginctl show-session $s -p Active --value)" = yes ] && [ "$(loginctl show-session $s -p LockedHint --value)" = no ] && { echo unlock; return; }
+    done; echo lock
+  }
+  last=; apply() { local s; s=$(state); [ "$s" = "$last" ] || { /usr/bin/umtprd -cmd:$s > /dev/null 2>&1; last=$s; echo "files over USB: $s"; }; }
+  sleep 2; apply
+  gdbus monitor --system --dest org.freedesktop.login1 | while read -r line; do case "$line" in *LockedHint*|*SessionNew*|*SessionRemoved*|*\'Active\'*) apply;; esac; done ;;
+*) sed -n '2,6p' "$0"; exit 2 ;;
+esac

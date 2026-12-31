@@ -1,0 +1,110 @@
+Subject: media: dw9719: add the DW9763 focus motor
+
+Same registers as the DW9719 but no known value in the INFO register, so it is only used when named in the device tree. With an optional supply
+for the pull-ups of the I2C bus.
+
+--- a/drivers/media/i2c/dw9719.c
++++ b/drivers/media/i2c/dw9719.c
+@@ -68,6 +68,10 @@
+ #define DW9761_VCM_PRELOAD		CCI_REG8(8)
+ #define DW9761_DEFAULT_VCM_PRELOAD	0x73
+ 
++/* DW9763: registers as DW9719, no INFO register value known; start values as used by the vendor */
++#define DW9763_DEFAULT_SAC		6
++#define DW9763_DEFAULT_VCM_FREQ		0x02
++
+ #define DW9800K_DEFAULT_SAC		1
+ #define DW9800K_MODE_SAC_SHIFT		6
+ #define DW9800K_DEFAULT_VCM_FREQ		0x10
+@@ -79,6 +83,7 @@
+ 	DW9719,
+ 	DW9761,
+ 	DW9800K,
++	DW9763,
+ };
+ 
+ struct dw9719_device {
+@@ -86,6 +91,7 @@
+ 	struct device *dev;
+ 	struct regmap *regmap;
+ 	struct regulator *regulator;
++	struct regulator *vio;	/* optional: I2C bus pull-up rail */
+ 	enum dw9719_model model;
+ 	u32 mode_low_bits;
+ 	u32 sac_mode;
+@@ -107,6 +113,8 @@
+ 	 */
+ 	if (cci_write(dw9719->regmap, reg_pwr, DW9719_SHUTDOWN, NULL))
+ 		dev_err(dw9719->dev, "Error writing to power register\n");
++	if (dw9719->vio)
++		regulator_disable(dw9719->vio);
+ 	return regulator_disable(dw9719->regulator);
+ }
+ 
+@@ -121,6 +129,15 @@
+ 	if (ret)
+ 		return ret;
+ 
++	if (dw9719->vio) {
++		ret = regulator_enable(dw9719->vio);
++		if (ret) {
++			regulator_disable(dw9719->regulator);
++			return ret;
++		}
++		fsleep(1000);
++	}
++
+ 	/*
+ 	 * Need 100us to transition from SHUTDOWN to STANDBY.
+ 	 * Jiggle the SCL pin to wake up the device (even when the regulator is
+@@ -144,6 +161,11 @@
+ 			dw9719->sac_mode = DW9800K_DEFAULT_SAC;
+ 			dw9719->vcm_freq = DW9800K_DEFAULT_VCM_FREQ;
+ 			goto props;
++		case DW9763:
++			dw9719->mode_low_bits = 0x00;
++			dw9719->sac_mode = DW9763_DEFAULT_SAC;
++			dw9719->vcm_freq = DW9763_DEFAULT_VCM_FREQ;
++			goto props;
+ 		default:
+ 			break;
+ 		}
+@@ -211,6 +233,7 @@
+ 		cci_write(dw9719->regmap, DW9761_VCM_PRELOAD,
+ 			  DW9761_DEFAULT_VCM_PRELOAD, &ret);
+ 		fallthrough;
++	case DW9763:
+ 	case DW9719:
+ 		cci_write(dw9719->regmap, DW9719_CONTROL, DW9719_ENABLE_RINGING, &ret);
+ 		cci_write(dw9719->regmap, DW9719_MODE, dw9719->mode_low_bits |
+@@ -372,6 +395,14 @@
+ 		return dev_err_probe(&client->dev, PTR_ERR(dw9719->regulator),
+ 				     "getting regulator\n");
+ 
++	dw9719->vio = devm_regulator_get_optional(&client->dev, "vio");
++	if (IS_ERR(dw9719->vio)) {
++		if (PTR_ERR(dw9719->vio) != -ENODEV)
++			return dev_err_probe(&client->dev, PTR_ERR(dw9719->vio),
++					     "getting vio regulator\n");
++		dw9719->vio = NULL;
++	}
++
+ 	v4l2_i2c_subdev_init(&dw9719->sd, client, &dw9719_ops);
+ 	dw9719->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
+ 	dw9719->sd.internal_ops = &dw9719_internal_ops;
+@@ -444,6 +475,7 @@
+ 	{ .name = "dw9719", .driver_data = (kernel_ulong_t)DW9719 },
+ 	{ .name = "dw9761", .driver_data = (kernel_ulong_t)DW9761 },
+ 	{ .name = "dw9800k", .driver_data = (kernel_ulong_t)DW9800K },
++	{ .name = "dw9763", .driver_data = (kernel_ulong_t)DW9763 },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(i2c, dw9719_id_table);
+@@ -453,6 +485,7 @@
+ 	{ .compatible = "dongwoon,dw9719", .data = (const void *)DW9719 },
+ 	{ .compatible = "dongwoon,dw9761", .data = (const void *)DW9761 },
+ 	{ .compatible = "dongwoon,dw9800k", .data = (const void *)DW9800K },
++	{ .compatible = "dongwoon,dw9763", .data = (const void *)DW9763 },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, dw9719_of_table);

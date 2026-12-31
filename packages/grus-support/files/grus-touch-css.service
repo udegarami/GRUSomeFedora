@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Touch sizes for GNOME apps: libadwaita's stylesheet with the phone's additions
+Before=display-manager.service greetd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/grus-touch-css
+
+[Install]
+WantedBy=multi-user.target

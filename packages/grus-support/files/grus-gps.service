@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Tell the satellite receiver which position messages to send
+After=ModemManager.service
+PartOf=ModemManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/grus-gps-setup
+TimeoutStartSec=150
+
+[Install]
+WantedBy=ModemManager.service

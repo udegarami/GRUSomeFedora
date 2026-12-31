@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT
+# After 60-grus-screen.conf: the same display description, plus the touch sizes for GNOME apps started by the shell
+[Service]
+Environment=G_RESOURCE_OVERLAYS=/mobi/phosh/gmobile/devices/display-panels=/usr/share/grus/display-panels:/org/gnome/Adwaita/styles/gtk.css=/run/grus/adwaita-touch.css

@@ -1,0 +1,132 @@
+Subject: soc: qcom: tell a remote processor that the application processor sleeps
+
+Clears a bit of the SMP2P entry "sleepstate" for the time of the sleep, as Android's kernel does. No measurable effect on this phone so far.
+
+--- a/drivers/soc/qcom/Kconfig
++++ b/drivers/soc/qcom/Kconfig
+@@ -202,6 +202,15 @@
+ 	  Say yes here to support the Qualcomm Shared Memory Point to Point
+ 	  protocol.
+ 
++config QCOM_SMP2P_SLEEPSTATE
++	tristate "Qualcomm SMP2P sleep state notification"
++	depends on QCOM_SMP2P
++	help
++	  Tells a remote processor (the audio/sensor DSP) through the SMP2P
++	  entry "sleepstate" whether the application processor is awake, so
++	  that it stops waking up for sensor samples nobody reads while the
++	  system is suspended.
++
+ config QCOM_SMSM
+ 	tristate "Qualcomm Shared Memory State Machine"
+ 	depends on MAILBOX
+--- a/drivers/soc/qcom/Makefile
++++ b/drivers/soc/qcom/Makefile
+@@ -28,6 +28,7 @@
+ obj-$(CONFIG_QCOM_SMEM_STATE) += smem_state.o
+ CFLAGS_smp2p.o := -I$(src)
+ obj-$(CONFIG_QCOM_SMP2P)	+= smp2p.o
++obj-$(CONFIG_QCOM_SMP2P_SLEEPSTATE)	+= smp2p_sleepstate.o
+ obj-$(CONFIG_QCOM_SMSM)	+= smsm.o
+ obj-$(CONFIG_QCOM_SOCINFO)	+= socinfo.o
+ obj-$(CONFIG_QCOM_SPM)		+= spm.o
+--- /dev/null
++++ b/drivers/soc/qcom/smp2p_sleepstate.c
+@@ -0,0 +1,97 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Tell a remote processor (the audio/sensor DSP) whether the application
++ * processor is awake.
++ *
++ * The DSP's sensor core keeps delivering sensor samples to its clients on the
++ * application processor. While Linux is suspended nobody reads them, but every
++ * sample still wakes the DSP (some 50 times a second with an accelerometer
++ * client), which keeps the DSP and with it the SoC out of its sleep states.
++ * The vendor kernel tells the DSP through one bit of the SMP2P entry
++ * "sleepstate": 1 = awake, 0 = suspended; the sensor core then holds back
++ * samples of non-wakeup sensors until the bit is set again.
++ *
++ * The bit number is the cell of the qcom,smem-states reference.
++ */
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/soc/qcom/smem_state.h>
++#include <linux/suspend.h>
++
++struct smp2p_sleepstate {
++	struct qcom_smem_state *state;
++	u32 mask;
++	struct notifier_block pm_nb;
++};
++
++static int smp2p_sleepstate_pm(struct notifier_block *nb, unsigned long event,
++			       void *unused)
++{
++	struct smp2p_sleepstate *s = container_of(nb, struct smp2p_sleepstate, pm_nb);
++
++	switch (event) {
++	case PM_SUSPEND_PREPARE:
++		qcom_smem_state_update_bits(s->state, s->mask, 0);
++		break;
++	case PM_POST_SUSPEND:
++		qcom_smem_state_update_bits(s->state, s->mask, s->mask);
++		break;
++	}
++
++	return NOTIFY_DONE;
++}
++
++static int smp2p_sleepstate_probe(struct platform_device *pdev)
++{
++	struct smp2p_sleepstate *s;
++	unsigned int bit;
++	int ret;
++
++	s = devm_kzalloc(&pdev->dev, sizeof(*s), GFP_KERNEL);
++	if (!s)
++		return -ENOMEM;
++
++	s->state = devm_qcom_smem_state_get(&pdev->dev, NULL, &bit);
++	if (IS_ERR(s->state))
++		return dev_err_probe(&pdev->dev, PTR_ERR(s->state),
++				     "no sleepstate entry\n");
++	if (bit > 31)
++		return -EINVAL;
++	s->mask = BIT(bit);
++
++	ret = qcom_smem_state_update_bits(s->state, s->mask, s->mask);
++	if (ret)
++		return ret;
++
++	s->pm_nb.notifier_call = smp2p_sleepstate_pm;
++	platform_set_drvdata(pdev, s);
++
++	return register_pm_notifier(&s->pm_nb);
++}
++
++static void smp2p_sleepstate_remove(struct platform_device *pdev)
++{
++	struct smp2p_sleepstate *s = platform_get_drvdata(pdev);
++
++	unregister_pm_notifier(&s->pm_nb);
++}
++
++static const struct of_device_id smp2p_sleepstate_match[] = {
++	{ .compatible = "qcom,smp2p-sleepstate" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, smp2p_sleepstate_match);
++
++static struct platform_driver smp2p_sleepstate_driver = {
++	.probe = smp2p_sleepstate_probe,
++	.remove = smp2p_sleepstate_remove,
++	.driver = {
++		.name = "smp2p-sleepstate",
++		.of_match_table = smp2p_sleepstate_match,
++	},
++};
++module_platform_driver(smp2p_sleepstate_driver);
++
++MODULE_DESCRIPTION("Qualcomm SMP2P sleep state notification to a remote processor");
++MODULE_LICENSE("GPL");

@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Dark style and quiet time by the clock
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/grus-schedule apply

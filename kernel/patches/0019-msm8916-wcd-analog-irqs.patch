@@ -1,0 +1,83 @@
+Subject: ASoC: msm8916-wcd-analog: enable the headset interrupts only while the component exists
+
+Their handlers use the component, and could run before it exists.
+
+--- a/sound/soc/codecs/msm8916-wcd-analog.c
++++ b/sound/soc/codecs/msm8916-wcd-analog.c
+@@ -317,6 +317,9 @@
+ 	unsigned int micbias1_cap_mode;
+ 	unsigned int micbias2_cap_mode;
+ 	unsigned int micbias_mv;
++	/* Switch, button press, button release: off until the component exists */
++	int irqs[3];
++	int num_irqs;
+ };
+ 
+ static const char *const adc2_mux_text[] = { "ZERO", "INP2", "INP3" };
+@@ -876,12 +879,19 @@
+ 
+ 	pm8916_wcd_setup_mbhc(priv);
+ 
++	for (reg = 0; reg < priv->num_irqs; reg++)
++		enable_irq(priv->irqs[reg]);
++
+ 	return 0;
+ }
+ 
+ static void pm8916_wcd_analog_remove(struct snd_soc_component *component)
+ {
+ 	struct pm8916_wcd_analog_priv *priv = dev_get_drvdata(component->dev);
++	int i;
++
++	for (i = 0; i < priv->num_irqs; i++)
++		disable_irq(priv->irqs[i]);
+ 
+ 	snd_soc_component_update_bits(component, CDC_D_CDC_RST_CTL,
+ 			    RST_CTL_DIG_SW_RST_N_MASK, 0);
+@@ -1344,12 +1354,13 @@
+ 	ret = devm_request_threaded_irq(dev, irq, NULL,
+ 			       pm8916_mbhc_switch_irq_handler,
+ 			       IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING |
+-			       IRQF_ONESHOT,
++			       IRQF_ONESHOT | IRQF_NO_AUTOEN,
+ 			       "mbhc switch irq", priv);
+ 	if (ret) {
+ 		dev_err(dev, "cannot request mbhc switch irq\n");
+ 		return ret;
+ 	}
++	priv->irqs[priv->num_irqs++] = irq;
+ 
+ 	if (priv->mbhc_btn_enabled) {
+ 		irq = platform_get_irq_byname(pdev, "mbhc_but_press_det");
+@@ -1359,12 +1370,14 @@
+ 		ret = devm_request_threaded_irq(dev, irq, NULL,
+ 				       mbhc_btn_press_irq_handler,
+ 				       IRQF_TRIGGER_RISING |
+-				       IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
++				       IRQF_TRIGGER_FALLING | IRQF_ONESHOT |
++				       IRQF_NO_AUTOEN,
+ 				       "mbhc btn press irq", priv);
+ 		if (ret) {
+ 			dev_err(dev, "cannot request mbhc button press irq\n");
+ 			return ret;
+ 		}
++		priv->irqs[priv->num_irqs++] = irq;
+ 
+ 		irq = platform_get_irq_byname(pdev, "mbhc_but_rel_det");
+ 		if (irq < 0)
+@@ -1373,12 +1386,14 @@
+ 		ret = devm_request_threaded_irq(dev, irq, NULL,
+ 				       mbhc_btn_release_irq_handler,
+ 				       IRQF_TRIGGER_RISING |
+-				       IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
++				       IRQF_TRIGGER_FALLING | IRQF_ONESHOT |
++				       IRQF_NO_AUTOEN,
+ 				       "mbhc btn release irq", priv);
+ 		if (ret) {
+ 			dev_err(dev, "cannot request mbhc button release irq\n");
+ 			return ret;
+ 		}
++		priv->irqs[priv->num_irqs++] = irq;
+ 	}
+ 
+ 	dev_set_drvdata(dev, priv);

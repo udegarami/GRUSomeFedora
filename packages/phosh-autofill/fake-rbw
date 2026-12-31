@@ -1,0 +1,17 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# For tests: a vault with invented logins. ACCOUNT=no: nobody has signed in yet, LOCKED=yes: unlocking gets cancelled
+S=${XDG_RUNTIME_DIR:-/tmp}/fake-rbw; case "$1 $2" in
+"config show") [ "$ACCOUNT" = no ] && [ ! -f $S ] && echo '{"email":null,"lock_timeout":3600}' || echo '{"email":"somebody@example.org"}';;
+"config set"|"config unset") echo "$*" >> $S.log;;
+"login "*|"sync "*) sleep .3; touch $S;;
+"unlock "*) [ "$LOCKED" = yes ] && { echo "rbw unlock: failed to read password from pinentry: operation cancelled" >&2; exit 1; }; sleep .2;;
+"lock "*) ;;
+"list --raw") python3 -c '
+import json; L=[("Mail","somebody@example.org",["https://mail.example.org/login"]),("Beispielbank","4711",["https://www.beispielbank.de"]),("Text Editor","writer",["https://texteditor.example"]),("BBC","reader@example.org",["https://www.bbc.co.uk"]),("Forum","somebody",["forum.example.net"]),("Router","",["http://192.168.1.1"]),("Musik","dj",["androidapp://org.example.musik"])]+[("Shop %d"%i,"kunde%d"%i,["https://shop%d.example"%i]) for i in range(60)]
+print(json.dumps([dict(id="00000000-0000-0000-0000-%012d"%i,name=n,user=u or None,folder=None,uris=h,type="Login") for i,(n,u,h) in enumerate(L)]+[dict(id="x",name="A note",user=None,folder=None,uris=None,type="Note")]))';;
+"get --raw") echo '{"id":"'$3'","data":{"username":"writer","password":"not-the-real-one","totp":"otpauth://totp/x?secret=ABC","uris":[]}}';;
+"get --field") echo writer;;
+"code "*) echo 123456;;
+"get "*) echo 'Pa$$ wörd"1'"'";;
+esac

@@ -1,0 +1,11 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Real black for GNOME apps in the dark style: grus-black on|off|status. For the user who runs it, apps show it from their next start on.
+C=${XDG_CONFIG_HOME:-$HOME/.config}/gtk-4.0/gtk.css; S=/usr/share/grus/black/gtk4.css; M='/* grus-black */'
+ours() { [ -e "$C" ] && head -n 1 "$C" | grep -qF "$M"; }
+case $1 in
+on) if [ -s "$C" ] && ! ours; then echo "$C has content of its own, left as it is" >&2; exit 1; fi
+	mkdir -p "${C%/*}"; { echo "$M"; cat "$S"; } > "$C.new" && mv "$C.new" "$C"; command -v flatpak > /dev/null && flatpak override --user --filesystem=xdg-config/gtk-4.0:ro ;;
+off) ours && rm "$C"; command -v flatpak > /dev/null && flatpak override --user --nofilesystem=xdg-config/gtk-4.0 ;;
+esac
+ours && echo on || echo off

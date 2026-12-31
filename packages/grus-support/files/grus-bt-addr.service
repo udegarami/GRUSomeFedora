@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Give the Bluetooth chip an address
+After=bluetooth.service
+ConditionPathExists=!/etc/grus-no-bt
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/grus-bt-addr
+
+[Install]
+WantedBy=multi-user.target

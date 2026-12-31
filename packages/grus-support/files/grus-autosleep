@@ -1,0 +1,59 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Mi 9 SE: sleep (suspend-to-idle) when nobody uses the phone, the way Android phones do.
+# Sleeps after the screen has been off for QUIET seconds, on battery only, never while a call exists,
+# sound is running, a program blocks sleep, someone is logged in over SSH, or /run/grus-awake exists.
+# The modem wakes the system for calls and SMS, the power button and RTC alarms wake it too, Wi-Fi see below.
+QUIET=${GRUS_AUTOSLEEP_QUIET:-30}; STEP=5; GRACE=10
+# With an open messenger connection Wi-Fi stays connected during sleep and wakes the phone for incoming data
+# (grus-wowlan). As a safety net the phone then also wakes every KEEPALIVE seconds, so that the apps can check
+# their connection. After data has arrived it goes back to sleep sooner, after QUIET_NET seconds; after a timer wake-up
+# it stays awake a little longer, QUIET_TIMER: WhatsApp needs 32 s to notice that its old connection is dead.
+KEEPALIVE=${GRUS_AUTOSLEEP_KEEPALIVE:-900}; QUIET_NET=15; QUIET_TIMER=35; EVERY=/run/grus-wake-every
+# how often something has asked for a wake-up so far (event count)
+wakes() { awk -v n="$1" '$1==n{print $3}' /sys/kernel/debug/wakeup_sources 2>/dev/null; }
+screen_on()  { grep -qs '^On' /sys/class/drm/card*-DSI-1/dpms; }
+on_charger() { [ "$(cat /sys/class/power_supply/pm660-charger/online 2>/dev/null)" = 1 ]; }
+in_call()    { ! mmcli -m any --voice-list-calls 2>/dev/null | grep -qi 'no calls'; }
+sound_on()   { grep -qs 'state: RUNNING' /proc/asound/card*/pcm*/sub*/status || bt_sound; }
+# Bluetooth headphones are no sound card of the kernel: ask the user's sound server, but only while a device is connected
+bt_link()    { compgen -G '/sys/class/bluetooth/hci0:*' >/dev/null; }
+bt_sound()   { bt_link && runuser -u "$(id -nu 1000)" -- env XDG_RUNTIME_DIR=/run/user/1000 timeout 3 pactl list short 2>/dev/null | grep -E '(^|[^a-z])bluez_(output|input)' | grep -q 'RUNNING'; }
+blocked()    { systemd-inhibit --list --no-legend 2>/dev/null | grep -E '(^| )sleep( |:)|:sleep|sleep:' | grep -qE 'block(-weak)? *$'; }
+ssh_open()   { [ -n "$(ss -Htn state established '( sport = :22 )' 2>/dev/null)" ]; }
+why_awake() {
+  [ -e /run/grus-awake ] && { echo flag; return; }
+  screen_on && { echo screen; return; }
+  on_charger && { echo charger; return; }
+  sound_on && { echo sound; return; }
+  ssh_open && { echo ssh; return; }
+  in_call && { echo call; return; }
+  blocked && { echo inhibitor; return; }
+  echo ""
+}
+quiet=0; last=""; need=$QUIET; rm -f $EVERY
+while sleep $STEP; do
+  w=$(why_awake)
+  if [ -n "$w" ]; then
+    [ "$w" != "$last" ] && [ $quiet -gt 0 ] && echo "staying awake: $w"
+    quiet=0; last=$w; need=$QUIET; continue
+  fi
+  last=""; quiet=$((quiet+STEP)); [ $quiet -lt $need ] && continue
+  t0=$(date +%s); b0=$(cat /sys/class/power_supply/qcom-battery/capacity 2>/dev/null)
+  echo "going to sleep (battery $b0 %)"
+  n0=$(cat /sys/power/suspend_stats/success 2>/dev/null)
+  m0=$(wakes qrtr-modem-user-data); w0=$(wakes 18800000.wifi); net=
+  if /usr/libexec/grus-wowlan on; then net=1; echo "$KEEPALIVE" > $EVERY; else rm -f $EVERY; fi
+  systemctl suspend --check-inhibitors=no || { echo "suspend refused"; /usr/libexec/grus-wowlan off; rm -f $EVERY; quiet=0; sleep 60; continue; }
+  # systemctl returns before the sleep has happened: wait until the kernel has counted one finished sleep
+  for i in $(seq 90); do [ "$(cat /sys/power/suspend_stats/success 2>/dev/null)" != "$n0" ] && break; sleep 1; done
+  echo "awake again after $(( $(date +%s) - t0 )) s (battery $(cat /sys/class/power_supply/qcom-battery/capacity 2>/dev/null) %)"
+  # still set if the sleep never happened
+  [ -n "$net" ] && /usr/libexec/grus-wowlan off; rm -f $EVERY
+  need=$QUIET
+  if [ -n "$net" ]; then
+    if [ "$(wakes 18800000.wifi)" != "$w0" ]; then need=$QUIET_NET
+    elif [ "$(wakes qrtr-modem-user-data)" = "$m0" ]; then need=$QUIET_TIMER; fi
+  fi
+  quiet=0; sleep $GRACE
+done

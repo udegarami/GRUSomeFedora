@@ -1,0 +1,32 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Loads the loudspeaker's protection program (Cirrus CS35L41) together with the
+# calibration measured for this very phone. The sound profile runs it before the
+# loudspeaker is used for the first time; running it again changes nothing.
+card=${1:-SE}
+prot="Speaker DSP1 Protection cd"
+get() { amixer -c "$card" cget "name=$1" 2>/dev/null | sed -n 's/^  : values=//p'; }
+put() { amixer -q -c "$card" cset "name=$1" "$2" >/dev/null 2>&1; }
+bytes() { printf '0x%02x,0x%02x,0x%02x,0x%02x' $(($1 >> 24 & 255)) $(($1 >> 16 & 255)) $(($1 >> 8 & 255)) $(($1 & 255)); }
+
+if [ "$(get 'Speaker DSP1 Preload Switch')" = on ]; then
+	[ "$(get "$prot CAL_STATUS")" = "$(bytes 1)" ] && exit 0
+	put 'Speaker DSP1 Preload Switch' 0
+fi
+put 'Speaker DSP1 Firmware' Protection
+put 'Speaker DSP1 Preload Switch' 1
+
+# Written by Xiaomi's factory calibration, copied from the phone's "persist" storage
+cal_r= ambient=
+[ -r /etc/grus/speaker-calibration ] && . /etc/grus/speaker-calibration
+case "$cal_r$ambient" in ''|*[!0-9]*) exit 0;; esac
+
+i=0
+while [ -z "$(get "$prot CAL_CHECKSUM")" ]; do
+	i=$((i + 1)); [ $i -gt 30 ] && exit 0; sleep .1
+done
+put "$prot CAL_R" "$(bytes "$cal_r")"
+put "$prot CAL_AMBIENT" "$(bytes "$ambient")"
+put "$prot CAL_STATUS" "$(bytes 1)"
+put "$prot CAL_CHECKSUM" "$(bytes $((cal_r + 1)))"
+exit 0

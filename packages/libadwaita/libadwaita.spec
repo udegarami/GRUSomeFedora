@@ -1,0 +1,401 @@
+# Fedora's spec file with the changes for the Xiaomi Mi 9 SE port. SPDX-License-Identifier: MIT
+%global apiver  1
+%global gtk_version 4.23.1
+%global glib_version 2.84.0
+
+Name:           libadwaita
+Version:        1.10.0
+Release:        3%{?dist}.grus
+Summary:        Building blocks for modern GNOME applications
+
+# part of src/adw-spring-animation.c is MIT
+License:        LGPL-2.1-or-later AND MIT
+URL:            https://gitlab.gnome.org/GNOME/libadwaita
+Source0:        https://download.gnome.org/sources/%{name}/%{gnome_major_minor_version}/%{name}-%{gnome_tarball_version}.tar.xz
+Patch100: back-key.patch
+
+%gnome_check_version
+
+BuildRequires:  desktop-file-utils
+BuildRequires:  gcc
+BuildRequires:  gettext
+BuildRequires:  gi-docgen
+BuildRequires:  libappstream-glib
+BuildRequires:  meson >= 0.63.0
+BuildRequires:  vala
+BuildRequires:  pkgconfig(appstream)
+BuildRequires:  pkgconfig(fribidi)
+BuildRequires:  pkgconfig(glib-2.0) >= %{glib_version}
+BuildRequires:  pkgconfig(gobject-introspection-1.0)
+BuildRequires:  pkgconfig(gtk4) >= %{gtk_version}
+
+Requires:       gtk4%{?_isa} >= %{gtk_version}
+
+%description
+Building blocks for modern GNOME applications.
+
+
+%package        devel
+Summary:        Development files for %{name}
+
+Requires:       %{name}%{?_isa} = %{version}-%{release}
+Requires:       vala
+Recommends:     %{name}-doc = %{version}-%{release}
+Suggests:       %{name}-demo = %{version}-%{release}
+
+%description    devel
+Development files for %{name}.
+
+
+%package        doc
+Summary:        Documentation files for %{name}
+BuildArch:      noarch
+
+Recommends:     %{name}-devel = %{version}-%{release}
+# Because web fonts from upstream are not bundled in the gi-docgen package,
+# packages containing documentation generated with gi-docgen should depend on
+# this metapackage to ensure the proper system fonts are present.
+Recommends:     gi-docgen-fonts
+
+%description    doc
+Documentation files for %{name}.
+
+
+%package        demo
+Summary:        Demo files for %{name}
+BuildArch:      noarch
+
+Requires:       %{name} = %{version}-%{release}
+Suggests:       %{name}-devel = %{version}-%{release}
+
+%description    demo
+Demo files for %{name}.
+
+
+%prep
+%autosetup -p1 -n %{name}-%{gnome_tarball_version}
+
+
+%build
+%meson \
+    -Ddocumentation=true \
+    %{nil}
+%meson_build
+
+
+%install
+%meson_install
+%find_lang %{name}
+
+
+%check
+appstream-util validate-relax --nonet %{buildroot}%{_metainfodir}/*.xml
+desktop-file-validate %{buildroot}%{_datadir}/applications/*.desktop
+
+
+%files -f %{name}.lang
+%license COPYING
+%doc README.md AUTHORS NEWS
+%{_bindir}/adwaita-%{apiver}-demo
+%{_libdir}/%{name}-%{apiver}.so.0
+%{_libdir}/girepository-1.0/*.typelib
+
+%files devel
+%dir %{_datadir}/gir-1.0
+%{_datadir}/gir-1.0/*-%{apiver}.gir
+%{_datadir}/vala/vapi/%{name}-%{apiver}.*
+%{_includedir}/%{name}-%{apiver}/
+%{_libdir}/%{name}-%{apiver}.so
+%{_libdir}/pkgconfig/*-%{apiver}.pc
+
+%files doc
+%{_docdir}/%{name}-%{apiver}/
+
+%files demo
+%{_datadir}/applications/*.desktop
+%{_datadir}/icons/hicolor/*/apps/*.svg
+%{_metainfodir}/*.metainfo.xml
+
+
+%changelog
+* Sun Dec 27 2026 Mi 9 SE port <noreply@localhost> - 1.10.0-3.grus
+- The back key works everywhere, not only in the focused widget
+
+* Tue Sep 15 2026 Lukáš Tyrychtr <ltyrycht@redhat.com> - 1.10.0-2
+- Drop an already merged patch
+
+* Tue Sep 15 2026 Lukáš Tyrychtr <ltyrycht@redhat.com> - 1.10.0-1
+- Update to 1.10.0
+
+* Tue Aug 04 2026 Jan Grulich <jgrulich@redhat.com> - 1.10~beta.1-2
+- Upstream backport: fix sassc requirement for tarball builds
+
+* Mon Aug 03 2026 Jan Grulich <jgrulich@redhat.com> - 1.10~beta.1-1
+- Update to 1.10.beta
+
+* Thu Jul 16 2026 Fedora Release Engineering <releng@fedoraproject.org> - 1.10~alpha.1-2
+- Rebuilt for https://fedoraproject.org/wiki/Fedora_45_Mass_Rebuild
+
+* Thu Jul 09 2026 Milan Crha <mcrha@redhat.com> - 1.10~alpha.1-1
+- Update to 1.10.alpha.1
+
+* Mon Jun 29 2026 Milan Crha <mcrha@redhat.com> - 1.10~alpha-1
+- Update to 1.10.alpha
+
+* Tue May 26 2026 nmontero <nmontero@redhat.com> - 1.9.1-1
+- Update to 1.9.1
+
+* Wed Mar 25 2026 Jan Grulich <jgrulich@redhat.com> - 1.9.0-3
+- Add configuration for release-monitoring
+
+* Mon Mar 16 2026 Milan Crha <mcrha@redhat.com> - 1.9.0-1
+- Update to 1.9.0
+
+* Tue Mar 03 2026 Jan Grulich <jgrulich@redhat.com> - 1.9~rc-1
+- Update to 1.9.rc
+
+* Mon Mar 02 2026 Jan Grulich <jgrulich@redhat.com> - 1.9~beta-5
+- Packit: drop upstream_project_url and rely on release-monitoring only
+
+* Wed Feb 25 2026 Jan Grulich <jgrulich@redhat.com> - 1.9~beta-4
+- Packit: drop fast_forward_merge_into as current stable branches diverge
+
+* Tue Feb 24 2026 Jan Grulich <jgrulich@redhat.com> - 1.9~beta-3
+- Onboard to Packit for stable Fedora branches
+
+* Tue Feb 03 2026 Jan Horak <jhorak@redhat.com> - 1.9~beta-2
+- Newer tag: f44-build-side-127992
+
+* Tue Feb 03 2026 Jan Horak <jhorak@redhat.com> - 1.9~beta-1
+- Update to 1.9.beta
+
+* Mon Jan 19 2026 Jan Horak <jhorak@redhat.com> - 1.9~alpha-1
+- Update to 1.9.alpha
+
+* Fri Jan 16 2026 Fedora Release Engineering <releng@fedoraproject.org> - 1.8.2-3
+- Rebuilt for https://fedoraproject.org/wiki/Fedora_44_Mass_Rebuild
+
+* Thu Dec 18 2025 Jeremy Bícha <jbicha@debian.org> - 1.8.2-2
+- Have libadwaita-devel Suggest instead of Recommend libadwaita-demo
+
+* Wed Dec 10 2025 Adrian Vovk <adrianvovk@gmail.com> - 1.8.2-1
+- Update to 1.8.2
+
+* Fri Oct 10 2025 Petr Schindler <pschindl@redhat.com> - 1.8.1-1
+- Update to 1.8.1
+
+* Mon Sep 15 2025 Michael Catanzaro <mcatanzaro@redhat.com> - 1.8.0-1
+- Update to 1.8.0
+
+* Thu Sep 04 2025 Michael Catanzaro <mcatanzaro@redhat.com> - 1.8~rc-1
+- Update to 1.8.rc
+
+* Tue Sep 02 2025 Michael Catanzaro <mcatanzaro@redhat.com> - 1.8~beta-3
+- Revert "Add mingw packages"
+
+* Thu Aug 28 2025 Marc-André Lureau <marcandre.lureau@redhat.com> - 1.8~beta-2
+- Add mingw packages
+
+* Tue Aug 05 2025 nmontero <nmontero@redhat.com> - 1.8~beta-1
+- Update to 1.8.beta
+
+* Thu Jul 24 2025 Fedora Release Engineering <releng@fedoraproject.org> - 1.8~alpha-2
+- Rebuilt for https://fedoraproject.org/wiki/Fedora_43_Mass_Rebuild
+
+* Mon Jun 30 2025 Milan Crha <mcrha@redhat.com> - 1.8~alpha-1
+- Update to 1.8.alpha
+
+* Tue May 27 2025 nmontero <nmontero@redhat.com> - 1.7.4-1
+- Update to 1.7.4
+
+* Mon May 26 2025 nmontero <nmontero@redhat.com> - 1.7.3-1
+- Update to 1.7.3
+
+* Mon Apr 14 2025 nmontero <nmontero@redhat.com> - 1.7.2-1
+- Update to 1.7.2
+
+* Wed Mar 19 2025 nmontero <nmontero@redhat.com> - 1.7.0-1
+- Update to 1.7.0
+
+* Fri Mar 07 2025 nmontero <nmontero@redhat.com> - 1.7~rc-1
+- Update to 1.7~rc
+
+* Mon Feb 03 2025 nmontero <nmontero@redhat.com> - 1.7~beta-1
+- Update to 1.7.beta
+
+* Mon Jan 20 2025 David King <amigadave@amigadave.com> - 1.7~alpha-2
+- Update sources
+
+* Mon Jan 20 2025 David King <amigadave@amigadave.com> - 1.7~alpha-1
+- Update to 1.7~alpha (#2336832)
+
+* Fri Jan 17 2025 Fedora Release Engineering <releng@fedoraproject.org> - 1.6.2-2
+- Rebuilt for https://fedoraproject.org/wiki/Fedora_42_Mass_Rebuild
+
+* Mon Nov 25 2024 nmontero <nmontero@redhat.com> - 1.6.2-1
+- Update to 1.6.2
+
+* Mon Oct 14 2024 nmontero <nmontero@redhat.com> - 1.6.1-1
+- Update to 1.6.1
+
+* Fri Sep 13 2024 Artem Polishchuk <ego.cordatus@gmail.com> - 1.6.0-1
+- Update to 1.6.0 (rhbz#2312219)
+
+* Tue Sep 03 2024 David King <amigadave@amigadave.com> - 1.6~rc-1
+- Update to 1.6.rc (#2309083)
+
+* Fri Aug 02 2024 Artem Polishchuk <ego.cordatus@gmail.com> - 1.6~beta-1
+- Update to 1.6.beta (rhbz#2302518)
+
+* Thu Jul 18 2024 Fedora Release Engineering <releng@fedoraproject.org> - 1.6~alpha-2
+- Rebuilt for https://fedoraproject.org/wiki/Fedora_41_Mass_Rebuild
+
+* Wed Jul 03 2024 Artem Polishchuk <ego.cordatus@gmail.com> - 1.6~alpha-1
+- Update to 1.6.alpha (rhbz#2295522)
+
+* Fri May 24 2024 Artem Polishchuk <ego.cordatus@gmail.com> - 1.5.1-1
+- Update to 1.5.1 (rhbz#2283119)
+
+* Fri Mar 15 2024 Artem Polishchuk <ego.cordatus@gmail.com> - 1.5.0-1
+- Update to 1.5.0 (rhbz#2269718)
+
+* Sat Mar 02 2024 Artem Polishchuk <ego.cordatus@gmail.com> - 1.5~rc-1
+- Update to 1.5.rc
+
+* Fri Feb 09 2024 Artem Polishchuk <ego.cordatus@gmail.com> - 1.5~beta-1
+- Update to 1.5.beta
+
+* Fri Feb 09 2024 Artem Polishchuk <ego.cordatus@gmail.com> - 1.4.3-1
+- Update to 1.4.3 (rhbz#2263525)
+
+* Thu Jan 25 2024 Fedora Release Engineering <releng@fedoraproject.org> - 1.4.2-3
+- Rebuilt for https://fedoraproject.org/wiki/Fedora_40_Mass_Rebuild
+
+* Sun Jan 21 2024 Fedora Release Engineering <releng@fedoraproject.org> - 1.4.2-2
+- Rebuilt for https://fedoraproject.org/wiki/Fedora_40_Mass_Rebuild
+
+* Sat Dec 02 2023 Artem Polishchuk <ego.cordatus@gmail.com> - 1.4.2-1
+- Update to 1.4.2 (rhbz#2252500)
+
+* Fri Dec 01 2023 Artem Polishchuk <ego.cordatus@gmail.com> - 1.4.1-1
+- Update to 1.4.1 (rhbz#2252428)
+
+* Tue Nov 14 2023 Yaakov Selkowitz <yselkowi@redhat.com> - 1.4.0-7
+- Rebuild against appstream-1.0
+
+* Tue Nov 07 2023 Florian Müllner <fmuellner@gnome.org> - 1.4.0-6
+- Drop sassc dependency
+
+* Tue Nov 07 2023 Kalev Lember <klember@redhat.com> - 1.4.0-5
+- Fix the build with appstream 1.0
+
+* Mon Oct 09 2023 Michael Catanzaro <mcatanzaro@redhat.com> - 1.4.0-4
+- Restore URL
+
+* Mon Oct 09 2023 Michael Catanzaro <mcatanzaro@redhat.com> - 1.4.0-3
+- Fix SPDX license list
+
+* Sun Oct 08 2023 Miroslav Suchý <msuchy@redhat.com> - 1.4.0-2
+- Migrate to SPDX license
+
+* Fri Sep 15 2023 Artem Polishchuk <ego.cordatus@gmail.com> - 1.4.0-1
+- Update to 1.4.0 (rhbz#2239181)
+
+* Sun Sep 03 2023 Artem Polishchuk <ego.cordatus@gmail.com> - 1.4~rc-1
+- Update to 1.4.rc (rh#2237061)
+
+* Fri Aug 04 2023 Kalev Lember <klember@redhat.com> - 1.4~beta-1
+- Update to 1.4.beta
+
+* Thu Jul 20 2023 Fedora Release Engineering <releng@fedoraproject.org> - 1.4~alpha-2
+- Rebuilt for https://fedoraproject.org/wiki/Fedora_39_Mass_Rebuild
+
+* Sat Jul 01 2023 Kalev Lember <klember@redhat.com> - 1.4~alpha-1
+- Update to 1.4.alpha (rhbz#2219015)
+
+* Fri Jun 09 2023 Artem Polishchuk <ego.cordatus@gmail.com> - 1.3.3-1
+- Update to 1.3.3 (rhbz#2213865)
+
+* Tue May 09 2023 Niels De Graef <nielsdegraef@gmail.com> - 1.3.2-2
+- libadwaita uses gettext instead of intltool
+
+* Sat Apr 22 2023 Artem Polishchuk <ego.cordatus@gmail.com> - 1.3.2-1
+- Update to 1.3.2
+
+* Fri Mar 17 2023 David King <amigadave@amigadave.com> - 1.3.1-1
+- Update to 1.3.1
+
+* Sun Mar 05 2023 David King <amigadave@amigadave.com> - 1.3~rc-1
+- Update to 1.3.rc
+
+* Wed Feb 15 2023 David King <amigadave@amigadave.com> - 1.3~beta-1
+- Update to 1.3.beta
+
+* Mon Feb 06 2023 David King <amigadave@amigadave.com> - 1.3~alpha-1
+- Update to 1.3.alpha
+
+* Thu Jan 19 2023 Fedora Release Engineering <releng@fedoraproject.org> - 1.2.0-3
+- Rebuilt for https://fedoraproject.org/wiki/Fedora_38_Mass_Rebuild
+
+* Wed Dec 14 2022 Benjamin A. Beasley <code@musicinmybrain.net> - 1.2.0-2
+- Ensure correct fonts are installed for HTML docs
+
+* Thu Sep 15 2022 Artem Polishchuk <ego.cordatus@gmail.com> - 1.2.0-1
+- Update to 1.2.0
+
+* Fri Sep 02 2022 Artem Polishchuk <ego.cordatus@gmail.com> - 1.2~rc-1
+- Update to 1.2.rc
+
+* Fri Aug 05 2022 Artem Polishchuk <ego.cordatus@gmail.com> - 1.2~beta-1
+- Update to 1.2.beta
+
+* Thu Jul 21 2022 Fedora Release Engineering <releng@fedoraproject.org> - 1.2~alpha-2
+- Rebuilt for https://fedoraproject.org/wiki/Fedora_37_Mass_Rebuild
+
+* Fri Jul 15 2022 Kalev Lember <klember@redhat.com> - 1.2~alpha-1
+- Update to 1.2.alpha
+
+* Wed Jun 01 2022 Artem Polishchuk <ego.cordatus@gmail.com> - 1.1.2-1
+- chore(update): 1.1.2
+
+* Fri Apr 22 2022 Artem Polishchuk <ego.cordatus@gmail.com> - 1.1.1-1
+- chore(update): 1.1.1
+
+* Fri Mar 18 2022 Artem Polishchuk <ego.cordatus@gmail.com> - 1.1.0-1
+- chore(update): 1.1.0
+
+* Mon Mar 07 2022 Artem Polishchuk <ego.cordatus@gmail.com> - 1.1~rc-1
+- chore(update): 1.1.rc
+
+* Mon Feb 14 2022 David King <amigadave@amigadave.com> - 1.1~beta-1
+- Update to 1.1.beta (#2053942)
+
+* Sat Feb 12 2022 Artem Polishchuk <ego.cordatus@gmail.com> - 1.0.2-1
+- chore(update): 1.0.2
+
+* Thu Jan 20 2022 Fedora Release Engineering <releng@fedoraproject.org> - 1.0.1-2
+- Rebuilt for https://fedoraproject.org/wiki/Fedora_36_Mass_Rebuild
+
+* Sun Jan 02 2022 Artem Polishchuk <ego.cordatus@gmail.com> - 1.0.1-1
+- chore(update): 1.0.1
+
+* Sat Jan 01 2022 Artem Polishchuk <ego.cordatus@gmail.com> - 1.0.0-1
+- chore(update): 1.0.0-1
+
+* Tue Dec 07 2021 Artem Polishchuk <ego.cordatus@gmail.com> - 1.0.0-0.7.beta.1
+- chore(update): 1.0.0-0.7.beta.1
+
+* Tue Nov 02 2021 Artem Polishchuk <ego.cordatus@gmail.com> - 1.0.0-0.6.alpha.4
+- chore(update): 1.0.0-0.6.alpha.4
+- build: Add Demo subpackage
+
+* Fri Oct 01 2021 Artem Polishchuk <ego.cordatus@gmail.com> - 1.0.0-0.5.alpha.3
+- chore(update): 1.0.0-0.5.alpha.3
+
+* Mon Aug 30 2021 Lyes Saadi <fedora@lyes.eu> - 1.0.0-0.4.alpha.2
+- Updating to alpha.2
+
+* Thu Jun 24 2021 Artem Polishchuk <ego.cordatus@gmail.com> - 1.0.0-0.3.alpha.1
+- Initial package
+
+## END: Generated by rpmautospec

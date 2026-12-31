@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Files over USB only while the phone is unlocked
+BindsTo=grus-usb-mtp.service
+After=grus-usb-mtp.service
+
+[Service]
+ExecStart=/usr/libexec/grus-usb-mtp watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=grus-usb-mtp.service

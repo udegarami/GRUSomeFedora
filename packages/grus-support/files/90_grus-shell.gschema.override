@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT
+# No coloured frame around small windows (dialogs): on a phone every window has the focus that is in front
+[mobi.phosh.phoc]
+focus-frame=false

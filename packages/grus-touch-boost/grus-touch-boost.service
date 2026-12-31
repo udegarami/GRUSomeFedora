@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Faster graphics while the screen is touched (Mi 9 SE)
+ConditionPathExists=/sys/class/devfreq/5000000.gpu/min_freq
+
+[Service]
+ExecStart=/usr/libexec/grus-touch-boost -p /run/phoc-motion/pipe
+RuntimeDirectory=phoc-motion
+Restart=on-failure
+RestartSec=5
+# A missed frame is what this is about
+Nice=-10
+# The files of the user's apps belong to the user
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=none
+MemoryDenyWriteExecute=yes
+DevicePolicy=closed
+DeviceAllow=char-input r
+
+[Install]
+WantedBy=multi-user.target

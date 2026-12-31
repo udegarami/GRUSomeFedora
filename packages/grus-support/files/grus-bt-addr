@@ -1,0 +1,13 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# The WCN3990 has no Bluetooth address of its own, so BlueZ hides it until it gets one.
+# Derive a stable, locally administered address from the phone's serial number.
+s=$(grep -oE 'androidboot\.serialno=[^ ]+' /proc/cmdline | head -1); [ -n "$s" ] || s=$(cat /etc/machine-id)
+h=$(printf 'grus-bt:%s' "$s" | sha256sum); a=02; for i in 0 2 4 6 8; do a=$a:${h:$i:2}; done
+for i in $(seq 40); do
+  if btmgmt config </dev/null 2>/dev/null | grep -q 'missing options:.*public-address'; then
+    (sleep 2) | timeout 5 btmgmt --index 0 public-addr "$a" >/dev/null 2>&1
+  elif [ -e /sys/class/bluetooth/hci0 ] && btmgmt info </dev/null 2>/dev/null | grep -q 'addr 02:'; then exit 0; fi
+  sleep 1
+done
+echo 'no Bluetooth controller to configure' >&2; exit 1

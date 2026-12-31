@@ -1,0 +1,31 @@
+Subject: drm/msm: align large kernel-managed mappings to 2 MB
+
+Lets the IOMMU use 2 MB blocks for display buffers (start the kernel with transparent_hugepage_shmem=within_size). With 4 KB pages every new
+picture on the screen floods the shared IOMMU with table lookups, and a running camera loses its data.
+
+--- a/drivers/gpu/drm/msm/msm_gem_vma.c
++++ b/drivers/gpu/drm/msm/msm_gem_vma.c
+@@ -4,6 +4,7 @@
+  * Author: Rob Clark <robdclark@gmail.com>
+  */
+ 
++#include <linux/sizes.h>
+ #include "drm/drm_file.h"
+ #include "drm/msm_drm.h"
+ #include "linux/file.h"
+@@ -388,8 +389,14 @@
+ 	if (vm->managed) {
+ 		BUG_ON(offset != 0);
+ 		BUG_ON(!obj);  /* NULL mappings not valid for kernel managed VM */
++		/*
++		 * Large buffers can consist of 2 MB pages. Only with addresses
++		 * aligned like that the IOMMU can use them, and the display
++		 * needs far fewer table lookups.
++		 */
+ 		ret = drm_mm_insert_node_in_range(&vm->mm, &vma->node,
+-						obj->size, PAGE_SIZE, 0,
++						obj->size,
++						obj->size >= SZ_2M ? SZ_2M : PAGE_SIZE, 0,
+ 						range_start, range_end, 0);
+ 
+ 		if (ret)

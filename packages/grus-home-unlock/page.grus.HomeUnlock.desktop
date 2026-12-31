@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+[Desktop Entry]
+Type=Application
+Name=Unlocking at Home
+Name[de]=Entsperren zu Hause
+Comment=No code on the lock screen while on your home Wi-Fi
+Comment[de]=Kein Code auf dem Sperrbildschirm im eigenen WLAN
+Exec=grus-home-unlock-settings
+Icon=page.grus.HomeUnlock
+Categories=Settings;GNOME;GTK;X-Phone-Settings;
+X-Purism-FormFactor=Workstation;Mobile;
+# reached through Settings > Phone, not from the app list
+NoDisplay=true

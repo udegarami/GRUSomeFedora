@@ -1,0 +1,89 @@
+--- a/src/hdy-carousel-box.c
++++ b/src/hdy-carousel-box.c
+@@ -10,6 +10,7 @@
+ #include "hdy-animation-private.h"
+ #include "hdy-cairo-private.h"
+ #include "hdy-carousel-box-private.h"
++#include "hdy-carousel.h"
+ 
+ #include <math.h>
+ 
+@@ -41,6 +42,8 @@
+   GtkWidget *widget;
+   GdkWindow *window;
+   gint position;
++  /* On displays with a scale there's something in between: 'position' in steps of the display's pixels */
++  gdouble exact_position;
+   gboolean visible;
+   gdouble size;
+   gdouble snap_point;
+@@ -557,8 +560,14 @@
+                        cairo_t   *cr)
+ {
+   HdyCarouselBox *self = HDY_CAROUSEL_BOX (widget);
++  GtkWidget *carousel = gtk_widget_get_ancestor (widget, HDY_TYPE_CAROUSEL);
++  gboolean nothing_behind;
+   GList *l;
+ 
++  /* There's no background behind the pages so they can be copied, that's much faster than blending them over it */
++  nothing_behind = carousel && self->spacing > 0 &&
++    gtk_style_context_has_class (gtk_widget_get_style_context (carousel), "hdy-nothing-behind");
++
+   for (l = self->children; l; l = l->next) {
+     HdyCarouselBoxChildInfo *info = l->data;
+ 
+@@ -611,10 +620,27 @@
+       continue;
+ 
+     if (self->orientation == GTK_ORIENTATION_VERTICAL)
+-      cairo_set_source_surface (cr, info->surface, 0, info->position);
++      cairo_set_source_surface (cr, info->surface, 0, info->exact_position);
+     else
+-      cairo_set_source_surface (cr, info->surface, info->position, 0);
+-    cairo_paint (cr);
++      cairo_set_source_surface (cr, info->surface, info->exact_position, 0);
++
++    if (nothing_behind) {
++      GdkRectangle page;
++
++      page.x = self->orientation == GTK_ORIENTATION_VERTICAL ? 0 : info->position;
++      page.y = self->orientation == GTK_ORIENTATION_VERTICAL ? info->position : 0;
++      page.width = self->child_width + 1;
++      page.height = self->child_height + 1;
++
++      cairo_save (cr);
++      gdk_cairo_rectangle (cr, &page);
++      cairo_clip (cr);
++      cairo_set_operator (cr, CAIRO_OPERATOR_SOURCE);
++      cairo_paint (cr);
++      cairo_restore (cr);
++    } else {
++      cairo_paint (cr);
++    }
+   }
+ 
+   return GDK_EVENT_PROPAGATE;
+@@ -718,7 +744,9 @@
+   gdouble x, y, offset;
+   gboolean is_rtl;
+   gdouble snap_point;
++  gint scale;
+ 
++  scale = gtk_widget_get_scale_factor (GTK_WIDGET (self));
+   snap_point = 0;
+ 
+   for (children = self->children; children; children = children->next) {
+@@ -760,11 +788,13 @@
+ 
+       if (self->orientation == GTK_ORIENTATION_VERTICAL) {
+         child_info->position = y;
++        child_info->exact_position = round (y * scale) / scale;
+         child_info->visible = child_info->position < alloc.height &&
+                               child_info->position + self->child_height > 0;
+         gdk_window_move (child_info->window, alloc.x, alloc.y + child_info->position);
+       } else {
+         child_info->position = x;
++        child_info->exact_position = round (x * scale) / scale;
+         child_info->visible = child_info->position < alloc.width &&
+                               child_info->position + self->child_width > 0;
+         gdk_window_move (child_info->window, alloc.x + child_info->position, alloc.y);

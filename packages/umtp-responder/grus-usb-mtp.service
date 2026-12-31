@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Files over USB (MTP), as with an Android phone
+After=grus-usbnet.service systemd-user-sessions.service
+ConditionPathExists=/sys/kernel/config/usb_gadget/g1
+
+[Service]
+ExecStart=/usr/libexec/grus-usb-mtp run
+ExecStopPost=/usr/libexec/grus-usb-mtp stop
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

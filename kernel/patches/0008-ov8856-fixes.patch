@@ -1,0 +1,91 @@
+Subject: media: ov8856: fix colour order, exposure range and line time
+
+get_format and a TRY set_format changed the colour order in use. The exposure limit wasn't updated with the mode, and two modes run at 24 instead
+of 30 images per second because their clock setting is slower than the driver claims.
+
+--- a/drivers/media/i2c/ov8856.c
++++ b/drivers/media/i2c/ov8856.c
+@@ -1560,7 +1560,12 @@
+ 		{
+ 			.width = 3264,
+ 			.height = 2448,
+-			.hts = 1932,
++			/*
++			 * 1932, but this mode's PLL settings (0x0302 = 0x3c
++			 * instead of 0x4b) make the clock slower than
++			 * OV8856_SCLK: 24 images per second were measured.
++			 */
++			.hts = 2415,
+ 			.vts_def = 2482,
+ 			.vts_min = 2482,
+ 			.reg_list = {
+@@ -1575,7 +1580,12 @@
+ 		{
+ 			.width = 1632,
+ 			.height = 1224,
+-			.hts = 1932,
++			/*
++			 * 1932, but this mode's PLL settings (0x0302 = 0x3c
++			 * instead of 0x4b) make the clock slower than
++			 * OV8856_SCLK: 24 images per second were measured.
++			 */
++			.hts = 2415,
+ 			.vts_def = 2482,
+ 			.vts_min = 2482,
+ 			.reg_list = {
+@@ -2131,7 +2141,8 @@
+ {
+ 	struct ov8856 *ov8856 = to_ov8856(sd);
+ 	const struct ov8856_mode *mode;
+-	s32 vblank_def, h_blank;
++	s32 vblank_def, h_blank, exposure_max;
++	int mbus_index;
+ 
+ 	mode = v4l2_find_nearest_size(ov8856->priv_lane->supported_modes,
+ 				      ov8856->modes_size,
+@@ -2139,8 +2150,11 @@
+ 				      fmt->format.height);
+ 
+ 	mutex_lock(&ov8856->mutex);
++	mbus_index = ov8856->cur_mbus_index;
+ 	ov8856_update_pad_format(ov8856, mode, &fmt->format);
+ 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
++		/* Trying a format must not change the colour pattern in use. */
++		ov8856->cur_mbus_index = mbus_index;
+ 		*v4l2_subdev_state_get_format(sd_state, fmt->pad) = fmt->format;
+ 	} else {
+ 		ov8856->cur_mode = mode;
+@@ -2157,6 +2171,15 @@
+ 					 OV8856_VTS_MAX - mode->height, 1,
+ 					 vblank_def);
+ 		__v4l2_ctrl_s_ctrl(ov8856->vblank, vblank_def);
++		/*
++		 * The line above does nothing if the value stays the same, but
++		 * the longest exposure depends on the height as well.
++		 */
++		exposure_max = mode->vts_def - OV8856_EXPOSURE_MAX_MARGIN;
++		__v4l2_ctrl_modify_range(ov8856->exposure,
++					 ov8856->exposure->minimum,
++					 exposure_max, ov8856->exposure->step,
++					 exposure_max);
+ 		h_blank = to_pixels_per_line(ov8856->priv_lane->link_freq_menu_items,
+ 					     mode->hts,
+ 					     mode->link_freq_index,
+@@ -2181,8 +2204,16 @@
+ 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY)
+ 		fmt->format = *v4l2_subdev_state_get_format(sd_state,
+ 							    fmt->pad);
+-	else
++	else {
++		/*
++		 * Report the colour pattern that was set: without this the
++		 * helper below falls back to the mode's default one and also
++		 * makes it the current one, so that reading the format after
++		 * setting it changes it.
++		 */
++		fmt->format.code = ov8856_mbus_codes[ov8856->cur_mbus_index];
+ 		ov8856_update_pad_format(ov8856, ov8856->cur_mode, &fmt->format);
++	}
+ 
+ 	mutex_unlock(&ov8856->mutex);
+ 

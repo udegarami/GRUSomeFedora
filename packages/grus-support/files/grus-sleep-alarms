@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# systemd sleep hook, Mi 9 SE: wake up in time for the alarms of the Clocks app
+case "$1" in
+pre) /usr/libexec/grus-alarm-wake pre ;;
+post) /usr/libexec/grus-alarm-wake post ;;
+esac
+exit 0

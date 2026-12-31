@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Open the phone-call audio path while a call is active
+Documentation=https://gitlab.postmarketos.org/postmarketOS/q6voiced
+After=sound.target ModemManager.service
+
+[Service]
+# The audio processor exchanges the voice with the modem for as long as PCM 4 of the phone's
+# sound card is open. q6voiced watches ModemManager and opens it for the time of a call.
+ExecStart=/usr/bin/q6voiced hw:SE,4
+Restart=on-failure
+RestartSec=2
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+PrivateNetwork=yes
+
+[Install]
+WantedBy=multi-user.target

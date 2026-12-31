@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT
+# Files over USB are on from the first start
+enable grus-usb-mtp.service
+enable grus-usb-mtp-lock.service

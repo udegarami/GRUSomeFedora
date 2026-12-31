@@ -1,0 +1,59 @@
+Subject: net: qrtr: data from the modem for a user space socket ends the sleep
+
+Calls and SMS wake the phone. Packets for kernel clients must not wake: the Wi-Fi driver talks to the modem's WLAN service at every suspend.
+
+--- a/net/qrtr/af_qrtr.c
++++ b/net/qrtr/af_qrtr.c
+@@ -5,6 +5,7 @@
+  */
+ #include <linux/module.h>
+ #include <linux/netlink.h>
++#include <linux/pm_wakeup.h>
+ #include <linux/qrtr.h>
+ #include <linux/termios.h>	/* For TIOCINQ/OUTQ */
+ #include <linux/spinlock.h>
+@@ -15,6 +16,16 @@
+ 
+ #include "qrtr.h"
+ 
++/*
++ * A data packet from the modem for a user space socket (ModemManager waiting
++ * for a call or an SMS, the remote file system server) must end system sleep:
++ * user space is frozen and nothing else would wake it. Packets for in-kernel
++ * clients (Wi-Fi firmware, IPA, ...) are handled without waking the system.
++ */
++#define QRTR_WAKE_NODE_MODEM	0
++#define QRTR_WAKE_MS		2000
++static struct wakeup_source *qrtr_wake_ws;
++
+ #define QRTR_PROTO_VER_1 1
+ #define QRTR_PROTO_VER_2 3
+ 
+@@ -555,6 +566,10 @@
+ 		if (!ipc)
+ 			goto err;
+ 
++		if (qrtr_wake_ws && cb->type == QRTR_TYPE_DATA &&
++		    cb->src_node == QRTR_WAKE_NODE_MODEM && !ipc->sk.sk_kern_sock)
++			pm_wakeup_ws_event(qrtr_wake_ws, QRTR_WAKE_MS, true);
++
+ 		if (sock_queue_rcv_skb(&ipc->sk, skb)) {
+ 			qrtr_port_put(ipc);
+ 			goto err;
+@@ -1422,6 +1437,8 @@
+ 	if (rc)
+ 		goto err_sock;
+ 
++	qrtr_wake_ws = wakeup_source_register(NULL, "qrtr-modem-user-data");
++
+ 	return 0;
+ 
+ err_sock:
+@@ -1437,6 +1454,7 @@
+ 	qrtr_ns_remove();
+ 	sock_unregister(qrtr_family.family);
+ 	proto_unregister(&qrtr_proto);
++	wakeup_source_unregister(qrtr_wake_ws);
+ }
+ module_exit(qrtr_proto_fini);
+ 

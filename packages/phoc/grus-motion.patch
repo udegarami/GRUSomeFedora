@@ -1,0 +1,5384 @@
+--- a/src/cursor.c
++++ b/src/cursor.c
+@@ -16,6 +16,7 @@
+ #include "gesture.h"
+ #include "input-method-relay.h"
+ #include "layer-shell-effects.h"
++#include "motion.h"
+ #include "server.h"
+ #include "style-manager.h"
+ #include "timed-animation.h"
+@@ -42,9 +43,42 @@
+ };
+ static GParamSpec *props[PROP_LAST_PROP];
+ 
++/* The last two reports about a finger, the newest one first */
++typedef struct {
++  struct {
++    double  x, y;
++    guint32 time;
++  } samples[2];
++  int      n_samples;
++
++  double   x, y;     /* what was shown or sent last */
++  guint32  time;
++  gboolean pending;  /* there's something that wasn't sent yet */
++} Finger;
++
+ typedef struct _PhocCursorPrivate {
+   /* Would be good to store on the surface itself */
+   PhocDraggableLayerSurface *drag_surface;
++  /* The finger is on the home page which itself stays where it is */
++  gboolean                   on_home_page;
++  /* The finger came from the bottom edge of the display while the sheet with the apps is open */
++  PhocDraggableLayerSurface *edge_sheet;
++  gboolean                   from_edge;
++  /* The finger goes along the home bar from one app to the next one */
++  gboolean                   switching;
++  /* The finger comes from the side to go back, that's what the program that listens there is for */
++  gboolean                   going_back;
++  /* The finger that drags, relative to where it began */
++  Finger                     finger;
++  /* The fingers the clients know about by their id */
++  GHashTable                *fingers;
++  /* `PHOC_DEBUG=pointer-touch`, where the pointer is */
++  struct {
++    double   x, y;
++    gboolean down;
++  } fake;
++  guint32                    event_time;
++  double                     start_lx, start_ly;
+   GSList                    *gestures;
+ 
+   /* The compositor tracked touch points */
+@@ -481,6 +515,27 @@
+ }
+ 
+ 
++/*
++ * To start an app a program asks for an activation token and proves with a serial that the user did something. GTK 3
++ * forgets the serial of a touch when the finger leaves the screen, so it uses the one of the last key or 0. wlroots
++ * turns down 0, the app never reports that it is up and its splash screen stays for many seconds. Later on that works
++ * as wlroots remembers a limited number of serials and accepts everything older than those. So let it be that way from
++ * the first touch on, otherwise it hits the first apps after each login.
++ */
++static void
++accept_old_serials (PhocSeat *seat, struct wlr_surface *surface)
++{
++  struct wl_client *wl_client = wl_resource_get_client (surface->resource);
++  struct wlr_seat_client *client = wlr_seat_client_for_wl_client (seat->seat, wl_client);
++
++  while (client && client->serials.count < WLR_SERIAL_RINGSET_SIZE) {
++    /* Only what isn't consecutive is remembered on its own */
++    wl_display_next_serial (wl_client_get_display (wl_client));
++    wlr_seat_client_next_serial (client);
++  }
++}
++
++
+ static void
+ send_touch_down (PhocSeat                    *seat,
+                  struct wlr_surface          *surface,
+@@ -490,6 +545,8 @@
+ {
+   uint32_t serial;
+ 
++  accept_old_serials (seat, surface);
++
+   if (should_ignore_touch_grab (seat, surface)) {
+     // currently wlr_seat_touch_send_* functions don't work, so temporarily
+     // restore grab to the default one and use notify_* instead
+@@ -979,6 +1036,7 @@
+ 
+   phoc_cursor_clear_view_state_change (self);
+   g_clear_pointer (&priv->touch_points, g_hash_table_destroy);
++  g_clear_pointer (&priv->fingers, g_hash_table_destroy);
+   g_clear_pointer (&priv->gestures, free_gestures);
+ 
+   g_clear_object (&priv->interface_settings);
+@@ -1033,6 +1091,413 @@
+ }
+ 
+ 
++static PhocDraggableLayerSurface *
++find_draggable (PhocDesktop *desktop, PhocOutput *output, const char *namespace)
++{
++  PhocLayerSurface *layer_surface;
++
++  if (!output)
++    return NULL;
++
++  wl_list_for_each (layer_surface, &output->layer_surfaces, link) {
++    if (phoc_layer_surface_get_mapped (layer_surface) &&
++        g_strcmp0 (phoc_layer_surface_get_namespace (layer_surface), namespace) == 0)
++      return phoc_desktop_get_draggable_layer_surface (desktop, layer_surface);
++  }
++  return NULL;
++}
++
++
++/**
++ * get_drag_target:
++ * @desktop: The desktop
++ * @layer_surface: Where the finger is
++ * @on_home_page:(out): Whether that's the home page
++ *
++ * There's nothing below the home page so it can't be dragged away. A swipe up there brings in the sheet with the
++ * apps instead. That's possible already shortly before the home surface came to rest.
++ *
++ * Returns: What moves when the finger does
++ */
++static PhocDraggableLayerSurface *
++get_drag_target (PhocDesktop *desktop, PhocLayerSurface *layer_surface, gboolean *on_home_page)
++{
++  PhocDraggableLayerSurface *drag_surface, *sheet;
++
++  *on_home_page = FALSE;
++  drag_surface = phoc_desktop_get_draggable_layer_surface (desktop, layer_surface);
++  if (!drag_surface || g_strcmp0 (phoc_layer_surface_get_namespace (layer_surface), "phosh home") != 0)
++    return drag_surface;
++
++  if (phoc_draggable_layer_surface_is_moving (drag_surface)) {
++    if (!phoc_draggable_layer_surface_is_unfolding (drag_surface) ||
++        phoc_draggable_layer_surface_get_progress (drag_surface) < 0.7)
++      return drag_surface;
++  } else if (!phoc_draggable_layer_surface_is_unfolded (drag_surface)) {
++    return drag_surface;
++  }
++
++  sheet = find_draggable (desktop, phoc_layer_surface_get_output (layer_surface), "phosh apps");
++  if (!sheet)
++    return drag_surface;
++
++  *on_home_page = TRUE;
++  return sheet;
++}
++
++
++/* A swipe down on the home page pulls in the top panel, no need to reach up to the edge of the display */
++static PhocDraggableSurfaceState
++drag_top_panel (PhocCursor *self, double off_x, double off_y)
++{
++  PhocCursorPrivate *priv = phoc_cursor_get_instance_private (self);
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
++  PhocLayerSurface *layer_surface = phoc_draggable_layer_surface_get_layer_surface (priv->drag_surface);
++  PhocDraggableLayerSurface *panel;
++
++  priv->on_home_page = FALSE;
++  if (off_y <= 0 || off_y < fabs (off_x))
++    return PHOC_DRAGGABLE_SURFACE_STATE_REJECTED;
++
++  panel = find_draggable (desktop, phoc_layer_surface_get_output (layer_surface), "phosh top-panel");
++  if (!panel || phoc_draggable_layer_surface_is_unfolded (panel) || phoc_draggable_layer_surface_is_moving (panel))
++    return PHOC_DRAGGABLE_SURFACE_STATE_REJECTED;
++
++  if (phoc_draggable_layer_surface_drag_start (panel, 0, 0, TRUE) == PHOC_DRAGGABLE_SURFACE_STATE_REJECTED)
++    return PHOC_DRAGGABLE_SURFACE_STATE_REJECTED;
++
++  /* Done with the sheet */
++  phoc_draggable_layer_surface_drag_end (priv->drag_surface, off_x, off_y);
++  priv->drag_surface = panel;
++
++  return phoc_draggable_layer_surface_drag_update (panel, off_x, off_y);
++}
++
++
++/* A swipe up from the bottom edge leads to the home page, from the sheet with the apps like from an app */
++#define EDGE_SIZE      16
++#define EDGE_THRESHOLD 24
++
++static PhocDraggableLayerSurface *
++find_edge_sheet (PhocDesktop *desktop, double lx, double ly)
++{
++  struct wlr_output *wlr_output = wlr_output_layout_output_at (desktop->layout, lx, ly);
++  PhocDraggableLayerSurface *sheet;
++  PhocOutput *output;
++  int width, height;
++
++  if (!wlr_output)
++    return NULL;
++
++  output = PHOC_OUTPUT (wlr_output->data);
++  wlr_output_effective_resolution (wlr_output, &width, &height);
++  if (ly < output->ly + height - EDGE_SIZE)
++    return NULL;
++
++  sheet = find_draggable (desktop, output, "phosh apps");
++  if (!sheet || phoc_draggable_layer_surface_is_moving (sheet) || !phoc_draggable_layer_surface_is_unfolded (sheet))
++    return NULL;
++
++  return sheet;
++}
++
++
++static void
++on_edge_update (PhocCursor *self, double off_x, double off_y)
++{
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
++  PhocCursorPrivate *priv = phoc_cursor_get_instance_private (self);
++  PhocDraggableLayerSurface *sheet = priv->edge_sheet;
++  PhocLayerSurface *layer_surface;
++
++  if (!phoc_desktop_has_draggable_layer_surface (desktop, sheet)) {
++    priv->edge_sheet = NULL;
++    return;
++  }
++
++  if (off_y > -EDGE_THRESHOLD || -off_y < fabs (off_x))
++    return;
++
++  priv->edge_sheet = NULL;
++  layer_surface = phoc_desktop_layer_surface_at (desktop, priv->start_lx, priv->start_ly, NULL, NULL);
++  if (layer_surface && phoc_seat_has_touch (self->seat))
++    send_touch_cancel (self->seat, layer_surface->layer_surface->surface);
++
++  phoc_draggable_layer_surface_slide (sheet, ANIM_DIR_IN);
++}
++
++
++/* Sideways along the home bar */
++#define SWITCH_THRESHOLD 12
++
++static gboolean
++begin_switch (PhocCursor *self, double off_x, double off_y)
++{
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
++  PhocCursorPrivate *priv = phoc_cursor_get_instance_private (self);
++  PhocLayerSurface *layer_surface;
++
++  if (fabs (off_x) < SWITCH_THRESHOLD || fabs (off_x) < 1.5 * fabs (off_y))
++    return FALSE;
++
++  if (!phoc_desktop_has_draggable_layer_surface (desktop, priv->drag_surface) ||
++      phoc_draggable_layer_surface_is_moving (priv->drag_surface) ||
++      phoc_draggable_layer_surface_is_unfolded (priv->drag_surface))
++    return FALSE;
++
++  layer_surface = phoc_draggable_layer_surface_get_layer_surface (priv->drag_surface);
++  if (g_strcmp0 (phoc_layer_surface_get_namespace (layer_surface), "phosh home") != 0)
++    return FALSE;
++
++  if (!phoc_motion_switch_begin (phoc_layer_surface_get_output (layer_surface), off_x))
++    return FALSE;
++
++  if (phoc_seat_has_touch (self->seat))
++    send_touch_cancel (self->seat, layer_surface->layer_surface->surface);
++
++  phoc_draggable_layer_surface_drag_end (priv->drag_surface, off_x, off_y);
++  priv->drag_surface = NULL;
++  priv->switching = TRUE;
++  priv->from_edge = TRUE;
++
++  return TRUE;
++}
++
++
++static void
++end_switch (PhocCursor *self)
++{
++  PhocCursorPrivate *priv = phoc_cursor_get_instance_private (self);
++  PhocView *view;
++
++  if (!priv->switching)
++    return;
++
++  priv->switching = FALSE;
++  view = phoc_motion_switch_end ();
++  if (view)
++    phoc_seat_set_focus_view (self->seat, view);
++}
++
++
++static void
++end_back (PhocCursor *self)
++{
++  PhocCursorPrivate *priv = phoc_cursor_get_instance_private (self);
++
++  if (!priv->going_back)
++    return;
++
++  priv->going_back = FALSE;
++  phoc_motion_back_end ();
++}
++
++
++/* {{{ where the finger is when an image is drawn */
++
++#define SAMPLE_LATENCY  5.0 /* ms, usually there's a report after that so that no guess is needed */
++#define SAMPLE_PREDICT  8.0 /* ms, at most */
++
++static void
++finger_add (Finger *finger, double x, double y, guint32 time)
++{
++  if (!finger->n_samples || finger->samples[0].time != time) {
++    finger->samples[1] = finger->samples[0];
++    finger->n_samples = MIN (finger->n_samples + 1, 2);
++  }
++  finger->samples[0].x = x;
++  finger->samples[0].y = y;
++  finger->samples[0].time = time;
++}
++
++
++/*
++ * The touch screen and the display have clocks of their own: between two images there are sometimes more and
++ * sometimes fewer reports. Showing the last one makes even movement look uneven. So work out where the finger was
++ * at the same point in time for every image, from the reports before and after that.
++ *
++ * Returns: `FALSE` if that's a guess which needs another look if nothing new comes
++ */
++static gboolean
++finger_get (Finger *finger, gint64 frame_us, double *x, double *y, guint32 *time)
++{
++  gint64 frame_ms = frame_us / 1000;
++  double gap, after, t;
++
++  *x = finger->samples[0].x;
++  *y = finger->samples[0].y;
++  *time = finger->samples[0].time;
++  if (finger->n_samples < 2 || !phoc_motion_has_samples ())
++    return TRUE;
++
++  gap = (gint32)(finger->samples[0].time - finger->samples[1].time);
++  /* Time from the newest report to the point in time we want */
++  after = (gint32)((guint32)frame_ms - finger->samples[0].time) + (frame_us % 1000) / 1000.0 - SAMPLE_LATENCY;
++  /* Too close, too far apart or too old */
++  if (gap < 2 || gap > 25 || after < -2 * gap)
++    return TRUE;
++
++  /* No news for a while: the finger rests, it's still there now */
++  if (after > 2 * gap) {
++    *time += (gint32)after;
++    return TRUE;
++  }
++
++  t = MIN (after, MIN (gap / 2, SAMPLE_PREDICT));
++  *x += (finger->samples[0].x - finger->samples[1].x) * t / gap;
++  *y += (finger->samples[0].y - finger->samples[1].y) * t / gap;
++  *time += (gint32)round (t);
++
++  return after <= 0;
++}
++
++
++/* The on-screen keyboard follows words along all points, a finger that begins there isn't about movement */
++static gboolean
++wants_all_reports (struct wlr_surface *surface)
++{
++  struct wlr_layer_surface_v1 *layer_surface;
++
++  layer_surface = wlr_layer_surface_v1_try_from_wlr_surface (wlr_surface_get_root_surface (surface));
++  return layer_surface && g_strcmp0 (layer_surface->namespace, "osk") == 0;
++}
++
++
++static void notify_touch_motion (PhocCursor *self, PhocOutput *output, struct wlr_touch_motion_event *event,
++                                 double lx, double ly);
++
++static void
++finger_send (PhocCursor *self, PhocOutput *output, int touch_id, Finger *finger, double x, double y, guint32 time)
++{
++  /* Clients calculate the speed so it always needs to be a bit later than the last time */
++  if ((gint32)(time - finger->time) <= 0)
++    time = finger->time + 1;
++
++  finger->x = x;
++  finger->y = y;
++  finger->time = time;
++  notify_touch_motion (self, output, &(struct wlr_touch_motion_event) { .touch_id = touch_id, .time_msec = time }, x, y);
++}
++
++
++/*
++ * Something else happens to the finger, before that the client needs to know where it is. Unless it was told where the
++ * finger most likely is by now: going back from there would look like a movement in the other direction.
++ */
++static void
++finger_flush (PhocCursor *self, int touch_id)
++{
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
++  PhocCursorPrivate *priv = phoc_cursor_get_instance_private (self);
++  Finger *finger = g_hash_table_lookup (priv->fingers, GINT_TO_POINTER (touch_id));
++  PhocOutput *output;
++
++  if (!finger || !finger->pending)
++    return;
++
++  finger->pending = FALSE;
++  if ((gint32)(finger->samples[0].time - finger->time) <= 0)
++    return;
++
++  output = phoc_desktop_layout_get_output (desktop, finger->samples[0].x, finger->samples[0].y);
++  if (output) {
++    finger_send (self, output, touch_id, finger,
++                 finger->samples[0].x, finger->samples[0].y, finger->samples[0].time);
++  }
++}
++
++
++/* Returns: `FALSE` if another image is needed */
++static gboolean
++sample_fingers (PhocCursor *self, PhocOutput *output, gint64 frame_us)
++{
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
++  PhocCursorPrivate *priv = phoc_cursor_get_instance_private (self);
++  g_autoptr (GList) ids = g_hash_table_get_keys (priv->fingers);
++  gboolean done = TRUE, sent = FALSE;
++
++  for (GList *l = ids; l; l = l->next) {
++    int touch_id = GPOINTER_TO_INT (l->data);
++    Finger *finger = g_hash_table_lookup (priv->fingers, l->data);
++    double x, y;
++    guint32 time;
++
++    if (!finger || !finger->pending ||
++        phoc_desktop_layout_get_output (desktop, finger->samples[0].x, finger->samples[0].y) != output)
++      continue;
++
++    finger->pending = !finger_get (finger, frame_us, &x, &y, &time);
++    if (finger->pending)
++      done = FALSE;
++
++    if (fabs (x - finger->x) < 0.02 && fabs (y - finger->y) < 0.02)
++      continue;
++
++    phoc_motion_stats_finger (frame_us, x, y);
++    finger_send (self, output, touch_id, finger, x, y, time);
++    sent = TRUE;
++  }
++
++  if (sent) {
++    wlr_seat_touch_notify_frame (self->seat->seat);
++    wlr_seat_touch_send_frame (self->seat->seat);
++  }
++
++  return done;
++}
++
++
++/**
++ * phoc_cursor_sample:
++ * @self: The cursor
++ * @output: The output that is about to be drawn
++ * @frame_us: When the last image was shown, monotonic time in µs
++ *
++ * Moves what the finger drags to where that belongs at this time and tells the clients where their fingers are. They
++ * draw their next image right after that.
++ *
++ * Returns: `FALSE` if another image is needed even without a new report
++ */
++gboolean
++phoc_cursor_sample (PhocCursor *self, PhocOutput *output, gint64 frame_us)
++{
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
++  PhocCursorPrivate *priv;
++  gboolean done, clients_done;
++  guint32 time;
++  double x, y;
++
++  g_assert (PHOC_IS_CURSOR (self));
++  priv = phoc_cursor_get_instance_private (self);
++
++  clients_done = sample_fingers (self, output, frame_us);
++  if (!priv->finger.n_samples)
++    return clients_done;
++
++  done = finger_get (&priv->finger, frame_us, &x, &y, &time);
++  if (fabs (x - priv->finger.x) < 0.05 && fabs (y - priv->finger.y) < 0.05)
++    return done && clients_done;
++
++  if (priv->switching) {
++    phoc_motion_switch_show (x);
++  } else if (priv->going_back) {
++    phoc_motion_back_update (x, y);
++  } else if (priv->drag_surface && phoc_desktop_has_draggable_layer_surface (desktop, priv->drag_surface) &&
++             phoc_draggable_layer_surface_get_state (priv->drag_surface) == PHOC_DRAGGABLE_SURFACE_STATE_DRAGGING) {
++    phoc_draggable_layer_surface_drag_show (priv->drag_surface, x, y);
++  } else {
++    /* Nothing moves with the finger */
++    return clients_done;
++  }
++
++  phoc_motion_stats_finger (frame_us, x, y);
++  priv->finger.x = x;
++  priv->finger.y = y;
++  return done && clients_done;
++}
++
++/* }}} */
++
+ static void
+ on_drag_begin (PhocGesture *gesture, double lx, double ly, PhocCursor *self)
+ {
+@@ -1045,15 +1510,34 @@
+   g_assert (PHOC_IS_CURSOR (self));
+ 
+   priv->drag_surface = NULL;
++  priv->on_home_page = FALSE;
++  end_switch (self);
++  end_back (self);
++  priv->finger.n_samples = 0;
++  priv->start_lx = lx;
++  priv->start_ly = ly;
++  priv->edge_sheet = find_edge_sheet (desktop, lx, ly);
++  priv->from_edge = !!priv->edge_sheet;
++  if (priv->from_edge)
++    return;
++
+   layer_surface = phoc_desktop_layer_surface_at (desktop, lx, ly, NULL, NULL);
+   if (!layer_surface)
+     return;
+ 
+-  drag_surface = phoc_desktop_get_draggable_layer_surface (desktop, layer_surface);
++  if (g_strcmp0 (phoc_layer_surface_get_namespace (layer_surface), "grus-back") == 0) {
++    PhocOutput *output = phoc_layer_surface_get_output (layer_surface);
++
++    priv->going_back = phoc_motion_back_begin (output, layer_surface->geo.x <= 0);
++    priv->from_edge = TRUE;
++    return;
++  }
++
++  drag_surface = get_drag_target (desktop, layer_surface, &priv->on_home_page);
+   if (!drag_surface)
+     return;
+ 
+-  if (phoc_draggable_layer_surface_drag_start (drag_surface, lx, ly) ==
++  if (phoc_draggable_layer_surface_drag_start (drag_surface, lx, ly, FALSE) ==
+       PHOC_DRAGGABLE_SURFACE_STATE_REJECTED) {
+     priv->drag_surface = NULL;
+   } else {
+@@ -1065,6 +1549,7 @@
+ static void
+ on_drag_update (PhocGesture *gesture, double off_x, double off_y, PhocCursor *self)
+ {
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
+   PhocCursorPrivate *priv;
+   PhocDraggableSurfaceState state;
+ 
+@@ -1072,10 +1557,44 @@
+   g_assert (PHOC_IS_CURSOR (self));
+   priv = phoc_cursor_get_instance_private (self);
+ 
+-  if (!priv->drag_surface)
++  finger_add (&priv->finger, off_x, off_y, priv->event_time);
++  priv->finger.x = off_x;
++  priv->finger.y = off_y;
++
++  if (priv->edge_sheet)
++    on_edge_update (self, off_x, off_y);
++
++  if (priv->switching) {
++    phoc_motion_switch_update (off_x);
+     return;
++  }
++
++  if (priv->going_back) {
++    phoc_motion_back_update (off_x, off_y);
++    return;
++  }
++
++  if (begin_switch (self, off_x, off_y))
++    return;
++
++  if (!phoc_desktop_has_draggable_layer_surface (desktop, priv->drag_surface)) {
++    priv->drag_surface = NULL;
++    return;
++  }
++
++  /* The touch belongs to the client by now: neither this surface nor the top panel moves */
++  if (phoc_draggable_layer_surface_was_withdrawn (priv->drag_surface)) {
++    phoc_draggable_layer_surface_drag_end (priv->drag_surface, off_x, off_y);
++    priv->drag_surface = NULL;
++    priv->on_home_page = FALSE;
++    phoc_gesture_reset (gesture);
++    return;
++  }
+ 
+   state = phoc_draggable_layer_surface_drag_update (priv->drag_surface, off_x, off_y);
++  if (state == PHOC_DRAGGABLE_SURFACE_STATE_REJECTED && priv->on_home_page)
++    state = drag_top_panel (self, off_x, off_y);
++
+   switch (state) {
+   case PHOC_DRAGGABLE_SURFACE_STATE_DRAGGING:
+     if (phoc_seat_has_touch (self->seat)) {
+@@ -1094,8 +1613,9 @@
+     }
+     break;
+   case PHOC_DRAGGABLE_SURFACE_STATE_REJECTED:
+-    phoc_gesture_reset (gesture);
+     phoc_draggable_layer_surface_drag_end (priv->drag_surface, off_x, off_y);
++    priv->drag_surface = NULL;
++    phoc_gesture_reset (gesture);
+     break;
+   default:
+     /* nothing todo */
+@@ -1107,13 +1627,18 @@
+ static void
+ on_drag_end (PhocGesture *gesture, double off_x, double off_y, PhocCursor *self)
+ {
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
+   PhocCursorPrivate *priv;
+ 
+   g_assert (PHOC_IS_GESTURE (gesture));
+   g_assert (PHOC_IS_CURSOR (self));
+   priv = phoc_cursor_get_instance_private (self);
+ 
+-  if (!priv->drag_surface)
++  priv->finger.n_samples = 0;
++  end_switch (self);
++  end_back (self);
++
++  if (!phoc_desktop_has_draggable_layer_surface (desktop, priv->drag_surface))
+     return;
+ 
+   phoc_draggable_layer_surface_drag_end (priv->drag_surface, off_x, off_y);
+@@ -1123,10 +1648,15 @@
+ static void
+ on_drag_cancel (PhocGesture *gesture, gpointer sequence, PhocCursor *self)
+ {
++  PhocCursorPrivate *priv;
++
+   g_assert (PHOC_IS_GESTURE (gesture));
+   g_assert (PHOC_IS_CURSOR (self));
++  priv = phoc_cursor_get_instance_private (self);
+ 
+-  /* Nothing to do here yet */
++  priv->finger.n_samples = 0;
++  end_switch (self);
++  end_back (self);
+   g_debug ("%s", __func__);
+ }
+ 
+@@ -1135,6 +1665,7 @@
+ on_swipe (PhocGestureSwipe *swipe_gesture, double vx, double vy, gpointer data)
+ {
+   PhocCursor *self = PHOC_CURSOR (data);
++  PhocCursorPrivate *priv = phoc_cursor_get_instance_private (self);
+   PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
+   PhocLayerSurface *layer_surface;
+   PhocDraggableLayerSurface *drag_surface;
+@@ -1143,16 +1674,31 @@
+ 
+   g_assert (PHOC_IS_GESTURE_SWIPE (swipe_gesture));
+ 
++  if (priv->from_edge)
++    return;
++
+   sequence = phoc_gesture_get_last_updated_sequence (PHOC_GESTURE (swipe_gesture));
+   if (!phoc_gesture_get_point (PHOC_GESTURE (swipe_gesture), sequence, &lx, &ly)) {
+     g_warning ("Failed to get event point for %p", sequence);
+     return;
+   }
+ 
++  /* The finger moved something, what it is above of in the end doesn't matter */
++  drag_surface = priv->drag_surface;
++  if (phoc_desktop_has_draggable_layer_surface (desktop, drag_surface) &&
++      phoc_draggable_layer_surface_is_moving (drag_surface)) {
++    phoc_draggable_layer_surface_fling (drag_surface, lx, ly, vx, vy);
++    return;
++  }
++
+   layer_surface = phoc_desktop_layer_surface_at (desktop, lx, ly, NULL, NULL);
+   if (!layer_surface)
+     return;
+ 
++  /* The sheet scrolls, only what began as a drag moves it */
++  if (phoc_layer_surface_is_sheet (layer_surface))
++    return;
++
+   drag_surface = phoc_desktop_get_draggable_layer_surface (desktop, layer_surface);
+   if (!drag_surface)
+     return;
+@@ -1173,6 +1719,7 @@
+ 
+   self->cursor = wlr_cursor_create ();
+ 
++  priv->fingers = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, g_free);
+   priv->touch_points = g_hash_table_new_full (g_direct_hash,
+                                               g_direct_equal,
+                                               NULL,
+@@ -1456,13 +2003,50 @@
+ }
+ 
+ 
++/* `PHOC_DEBUG=pointer-touch`: the pointer is a finger, for tests without a touch screen */
++static gboolean
++fake_touch (PhocCursor *self, struct wlr_pointer *pointer, guint32 time, gboolean button, gboolean pressed)
++{
++  PhocCursorPrivate *priv = phoc_cursor_get_instance_private (self);
++  struct wlr_touch *touch = (struct wlr_touch *)pointer;
++
++  if (!phoc_server_check_debug_flags (phoc_server_get_default (), PHOC_SERVER_DEBUG_FLAG_POINTER_TOUCH))
++    return FALSE;
++
++  if (button && pressed) {
++    priv->fake.down = TRUE;
++    phoc_cursor_handle_touch_down (self, &(struct wlr_touch_down_event) {
++      .touch = touch, .time_msec = time, .x = priv->fake.x, .y = priv->fake.y
++    });
++  } else if (button) {
++    priv->fake.down = FALSE;
++    phoc_cursor_handle_touch_up (self, &(struct wlr_touch_up_event) { .touch = touch, .time_msec = time });
++  } else if (priv->fake.down) {
++    phoc_cursor_handle_touch_motion (self, &(struct wlr_touch_motion_event) {
++      .touch = touch, .time_msec = time, .x = priv->fake.x, .y = priv->fake.y
++    });
++  }
++  wlr_seat_touch_notify_frame (self->seat->seat);
++  phoc_seat_notify_activity (self->seat);
++
++  return TRUE;
++}
++
++
+ static void
+ handle_pointer_motion_absolute (struct wl_listener *listener, void *data)
+ {
+   PhocCursor *self = wl_container_of (listener, self, motion_absolute);
++  PhocCursorPrivate *priv = phoc_cursor_get_instance_private (self);
+   struct wlr_pointer_motion_absolute_event *event = data;
+   double dx, dy, lx, ly;
+ 
++  priv->event_time = event->time_msec;
++  priv->fake.x = event->x;
++  priv->fake.y = event->y;
++  if (fake_touch (self, event->pointer, event->time_msec, FALSE, FALSE))
++    return;
++
+   wlr_cursor_absolute_to_layout_coords (self->cursor,
+                                         &event->pointer->base,
+                                         event->x, event->y,
+@@ -1485,10 +2069,15 @@
+   PhocEventType type;
+   bool is_touch = event->pointer->base.type == WLR_INPUT_DEVICE_TOUCH;
+ 
++  if (fake_touch (self, event->pointer, event->time_msec, TRUE, event->state == WL_POINTER_BUTTON_STATE_PRESSED))
++    return;
++
+   phoc_seat_notify_activity (self->seat);
+   g_debug ("%s %d is_touch: %d", __func__, __LINE__, is_touch);
+   if (!is_touch) {
+     type = event->state ? PHOC_EVENT_BUTTON_PRESS : PHOC_EVENT_BUTTON_RELEASE;
++    if (event->state)
++      phoc_motion_touch (self->cursor->x, self->cursor->y);
+     handle_gestures_for_event_at (self, self->cursor->x, self->cursor->y, type, event, sizeof (*event));
+   }
+ 
+@@ -1562,6 +2151,7 @@
+   touch_point = phoc_cursor_add_touch_point (self, event);
+   lx = touch_point->lx;
+   ly = touch_point->ly;
++  phoc_motion_touch (lx, ly);
+   handle_gestures_for_event_at (self, lx, ly, PHOC_EVENT_TOUCH_BEGIN, event, sizeof (*event));
+ 
+   if (seat->touch_id == -1 && priv->mode == PHOC_CURSOR_PASSTHROUGH) {
+@@ -1579,6 +2169,15 @@
+     struct wlr_surface *root = wlr_surface_get_root_surface (surface);
+ 
+     send_touch_down (seat, surface, event, sx, sy);
++    if (!wants_all_reports (surface)) {
++      Finger *finger = g_new0 (Finger, 1);
++
++      finger_add (finger, lx, ly, event->time_msec);
++      finger->x = lx;
++      finger->y = ly;
++      finger->time = event->time_msec;
++      g_hash_table_insert (priv->fingers, GINT_TO_POINTER (event->touch_id), finger);
++    }
+ 
+     if (view)
+       phoc_seat_set_focus_view (seat, view);
+@@ -1600,7 +2199,7 @@
+ phoc_cursor_handle_touch_up (PhocCursor                *self,
+                              struct wlr_touch_up_event *event)
+ {
+-  struct wlr_touch_point *point = wlr_seat_touch_get_point (self->seat->seat, event->touch_id);
++  struct wlr_touch_point *point;
+   PhocTouchPoint *touch_point;
+   PhocCursorPrivate *priv = phoc_cursor_get_instance_private (self);
+ 
+@@ -1611,6 +2210,8 @@
+   if (!touch_point)
+     return;
+ 
++  finger_flush (self, event->touch_id);
++  g_hash_table_remove (priv->fingers, GINT_TO_POINTER (event->touch_id));
+   handle_gestures_for_event_at (self, touch_point->lx, touch_point->ly,
+                                 PHOC_EVENT_TOUCH_END, event, sizeof (*event));
+   phoc_cursor_remove_touch_point (self, event->touch_id);
+@@ -1618,6 +2219,8 @@
+   if (self->seat->touch_id == event->touch_id)
+     self->seat->touch_id = -1;
+ 
++  /* A swipe that ended with this event might have canceled the client's touch points, so look it up only now */
++  point = wlr_seat_touch_get_point (self->seat->seat, event->touch_id);
+   /* If the gesture got canceled don't notify any clients */
+   if (!point)
+     return;
+@@ -1642,8 +2245,11 @@
+   PhocCursorPrivate *priv = phoc_cursor_get_instance_private (self);
+   struct wlr_touch_point *point;
+   PhocTouchPoint *touch_point;
++  PhocOutput *output;
++  Finger *finger;
+   double lx, ly;
+ 
++  priv->event_time = event->time_msec;
+   touch_point = phoc_cursor_update_touch_point (self, event);
+   g_return_if_fail (touch_point);
+   lx = touch_point->lx;
+@@ -1655,10 +2261,38 @@
+   if (!point)
+     return;
+ 
+-  PhocOutput *output = phoc_desktop_layout_get_output (desktop, lx, ly);
++  output = phoc_desktop_layout_get_output (desktop, lx, ly);
+   if (!output)
+     return;
+ 
++  finger = g_hash_table_lookup (priv->fingers, GINT_TO_POINTER (event->touch_id));
++  if (finger && output->wlr_output->enabled && phoc_motion_has_samples ()) {
++    /* The client gets it right before it draws its next image */
++    finger_add (finger, lx, ly, event->time_msec);
++    finger->pending = TRUE;
++    wlr_output_schedule_frame (output->wlr_output);
++    return;
++  }
++
++  notify_touch_motion (self, output, event, lx, ly);
++}
++
++
++/* Tell the client below the finger, `event` only needs the touch id and the time */
++static void
++notify_touch_motion (PhocCursor                    *self,
++                     PhocOutput                    *output,
++                     struct wlr_touch_motion_event *event,
++                     double                         lx,
++                     double                         ly)
++{
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
++  PhocCursorPrivate *priv = phoc_cursor_get_instance_private (self);
++  struct wlr_touch_point *point = wlr_seat_touch_get_point (self->seat->seat, event->touch_id);
++
++  if (!point)
++    return;
++
+   double sx, sy;
+   struct wlr_surface *surface = point->surface;
+ 
+@@ -1700,7 +2334,9 @@
+           break;
+         }
+       }
+-      g_assert (found);
++      /* It can be gone by now */
++      if (!found)
++        return;
+     } else {
+       PhocView *view = phoc_view_from_wlr_surface (root);
+       if (view) {
+--- a/src/cursor.h
++++ b/src/cursor.h
+@@ -104,6 +104,7 @@
+                                            struct wlr_touch_down_event                   *event);
+ void        phoc_cursor_handle_touch_up (PhocCursor                                      *self,
+                                          struct wlr_touch_up_event                       *event);
++gboolean    phoc_cursor_sample              (PhocCursor *self, PhocOutput *output, gint64 frame_us);
+ void        phoc_cursor_handle_touch_motion (PhocCursor                                  *self,
+                                              struct wlr_touch_motion_event               *event);
+ void        phoc_cursor_handle_tool_axis (PhocCursor                                     *self,
+--- a/src/desktop.c
++++ b/src/desktop.c
+@@ -34,6 +34,7 @@
+ #include "desktop-xwayland.h"
+ #include "idle-inhibit.h"
+ #include "layer-shell.h"
++#include "motion.h"
+ #include "output.h"
+ #include "seat.h"
+ #include "server.h"
+@@ -397,6 +398,9 @@
+   if (!self->maximize)
+     goto out;
+ 
++  if (phoc_motion_switch_shows (view))
++    goto out;
++
+   top_view = phoc_workspace_get_view_by_index (priv->active_workspace, 0);
+   /* XWayland parent relations can be complicated and aren't described by PhocView
+    * relationships very well at the moment, so just make all XWayland windows visible
+@@ -1217,6 +1221,24 @@
+ }
+ 
+ /**
++ * phoc_desktop_has_draggable_layer_surface:
++ * @self: The `PhocDesktop`
++ * @drag_surface:(nullable): The draggable layer surface, possibly gone already
++ *
++ * Returns: Whether the draggable layer surface still exists
++ */
++gboolean
++phoc_desktop_has_draggable_layer_surface (PhocDesktop *self, PhocDraggableLayerSurface *drag_surface)
++{
++  PhocDesktopPrivate *priv;
++
++  g_assert (PHOC_IS_DESKTOP (self));
++
++  priv = phoc_desktop_get_instance_private (self);
++  return phoc_layer_shell_effects_has_draggable_layer_surface (priv->layer_shell_effects, drag_surface);
++}
++
++/**
+  * phoc_desktop_get_layer_surface_stacks:
+  * @self: The desktop
+  *
+--- a/src/desktop.h
++++ b/src/desktop.h
+@@ -174,6 +174,8 @@
+ PhocDraggableLayerSurface *
+                         phoc_desktop_get_draggable_layer_surface (PhocDesktop *self,
+                                                                   PhocLayerSurface *layer_surface);
++gboolean                phoc_desktop_has_draggable_layer_surface (PhocDesktop *self,
++                                                                  PhocDraggableLayerSurface *drag_surface);
+ GSList *                phoc_desktop_get_layer_surface_stacks    (PhocDesktop *self);
+ 
+ PhocGtkShell *          phoc_desktop_get_gtk_shell               (PhocDesktop *self);
+--- a/src/layer-shell.c
++++ b/src/layer-shell.c
+@@ -120,6 +120,23 @@
+ }
+ 
+ 
++/* The sheet reaches down to the edge of the display and only makes room for the keyboard while it's
++ * in use. That way it keeps its size while it moves and while it's out of sight. */
++static void
++adjust_sheet_bounds (PhocOutput *output, PhocLayerSurface *sheet, int output_height, struct wlr_box *bounds)
++{
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
++  PhocDraggableLayerSurface *drag_surface = phoc_desktop_get_draggable_layer_surface (desktop, sheet);
++  PhocLayerSurface *osk = phoc_layer_shell_find_osk (output);
++
++  if (osk && osk->mapped && osk->layer_surface->current.exclusive_zone > 0 &&
++      drag_surface && phoc_draggable_layer_surface_is_unfolded (drag_surface))
++    return;
++
++  bounds->height = output_height - bounds->y;
++}
++
++
+ static gboolean
+ arrange_layer (PhocOutput                     *output,
+                GSList                         *seats, /* PhocSeat */
+@@ -141,7 +158,9 @@
+     if (layer_surface->layer != layer)
+       continue;
+ 
+-    if (exclusive != (state->exclusive_zone > 0))
++    gboolean is_sheet = phoc_layer_surface_is_sheet (layer_surface);
++
++    if (exclusive != (state->exclusive_zone > 0 && !is_sheet))
+       continue;
+ 
+     struct wlr_box bounds;
+@@ -150,6 +169,11 @@
+     else
+       bounds = *usable_area;
+ 
++    if (is_sheet)
++      adjust_sheet_bounds (output, layer_surface, full_area.height, &bounds);
++    else if (g_strcmp0 (wlr_layer_surface->namespace, "phosh home") == 0)
++      bounds.height = full_area.height - bounds.y; /* Not even a keyboard makes it smaller */
++
+     struct wlr_box box = {
+       .width = state->desired_width,
+       .height = state->desired_height
+@@ -208,7 +232,9 @@
+     /* Apply */
+     struct wlr_box old_geo = layer_surface->geo;
+     layer_surface->geo = box;
+-    if (wlr_layer_surface->surface->mapped) {
++    /* The top bar counts before it has its first image, so the home surface gets its final size at once */
++    if ((wlr_layer_surface->surface->mapped ||
++         g_strcmp0 (wlr_layer_surface->namespace, "phosh top-panel") == 0) && !is_sheet) {
+       apply_exclusive (usable_area, state->anchor, state->exclusive_zone,
+                        state->margin.top, state->margin.right,
+                        state->margin.bottom, state->margin.left);
+--- a/src/layer-shell-effects.c
++++ b/src/layer-shell-effects.c
+@@ -12,15 +12,19 @@
+ 
+ #include "layer-shell.h"
+ #include "layer-shell-effects.h"
++#include "motion.h"
+ #include "server.h"
+ 
+ #include <glib-object.h>
+ 
+ #define LAYER_SHELL_EFFECTS_VERSION 3
+-#define DRAG_ACCEPT_THRESHOLD_DISTANCE 16
++#define DRAG_ACCEPT_THRESHOLD_DISTANCE 10
+ #define DRAG_REJECT_THRESHOLD_DISTANCE 24
+-#define SLIDE_ANIM_DURATION_MS 300 /* ms */
+-#define FLING_V_MIN 1500
++#define FLING_V_MIN 600
++/* Stiffness of the spring that pulls a surface to its rest position. 95% of the way take 4.7 / omega seconds */
++#define SPRING_OMEGA 21.0 /* 1/s */
++/* Close enough to the rest position to stop */
++#define SPRING_REST 0.3 /* px */
+ 
+ typedef enum {
+   PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_TOP = (ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+@@ -62,16 +66,26 @@
+   PhocDraggableSurfaceState state;
+   struct {
+     /* Margin at gesture start */
+-    int      start_margin;
++    double   start_margin;
++    /* The exact margin, layer surfaces only know whole layout pixels */
++    double   margin;
++    /* Speed of the margin in px/s and when it was measured last */
++    double   velocity;
++    gint64   when;
++    double   when_margin;
++    /* Not a report about the finger but where it is when an image is shown */
++    gboolean only_shown;
++    /* How far the finger was when the drag was accepted, the surface doesn't jump by that much */
++    double   accept_x, accept_y;
+     /* Threshold until drag is accepted */
+     int      pending_accept;
+     /* Threshold until drag is rejected */
+     int      pending_reject;
+     /* Slide in/out animation */
+     guint    anim_id;
+-    float    anim_t;
+-    int32_t  anim_duration;
+-    int32_t  anim_start;
++    double   anim_t;
++    double   anim_distance;
++    double   anim_velocity;
+     int32_t  anim_end;
+     PhocAnimDir anim_dir;
+     enum zphoc_draggable_layer_surface_v1_drag_end_state last_state;
+@@ -139,6 +153,8 @@
+ static PhocAlphaLayerSurface     *phoc_alpha_layer_surface_from_resource     (struct wl_resource *resource);
+ static PhocStackedLayerSurface   *phoc_stacked_layer_surface_from_resource   (struct wl_resource *resource);
+ 
++static void apply_margin (PhocDraggableLayerSurface *drag_surface, double margin);
++
+ static void
+ resource_handle_destroy(struct wl_client *client,
+                         struct wl_resource *resource)
+@@ -647,10 +663,31 @@
+   drag_surface->current.drag_mode = drag_surface->pending.drag_mode;
+   drag_surface->current.drag_handle = drag_surface->pending.drag_handle;
+ 
++  /* What rests at its folded margin just is there when that changes: at the start, after size changes. Moving would
++   * show what's in the panel. */
++  if (changed && !phoc_draggable_layer_surface_is_unfolded (drag_surface) &&
++      !phoc_draggable_layer_surface_is_moving (drag_surface)) {
++    apply_margin (drag_surface, drag_surface->current.folded);
++    /* The client hears the same as after an animation */
++    drag_surface->drag.last_state = ZPHOC_DRAGGABLE_LAYER_SURFACE_V1_DRAG_END_STATE_FOLDED;
++    zphoc_draggable_layer_surface_v1_send_dragged (drag_surface->resource, drag_surface->current.folded);
++    zphoc_draggable_layer_surface_v1_send_drag_end (drag_surface->resource, drag_surface->drag.last_state);
++    if (phoc_layer_surface_get_output (layer_surface))
++      phoc_layer_shell_arrange (phoc_layer_surface_get_output (layer_surface));
++    changed = FALSE;
++  }
++
+   /* Update animation end in case it's ongoing to compensate for size changes */
+   if (changed && drag_surface->drag.anim_dir == ANIM_DIR_IN) {
+     drag_surface->drag.anim_end = drag_surface->current.folded;
+     phoc_draggable_layer_surface_slide (drag_surface, ANIM_DIR_IN);
++
++    /* The whole display turns, that's enough movement. Be there with the next frame. */
++    if (drag_surface->state == PHOC_DRAGGABLE_SURFACE_STATE_ANIMATING &&
++        phoc_motion_is_turning (phoc_layer_surface_get_output (layer_surface))) {
++      drag_surface->drag.anim_distance = drag_surface->drag.anim_velocity = 0;
++      apply_margin (drag_surface, drag_surface->drag.anim_end);
++    }
+   }
+ 
+   /* TODO: cancel related gestures on drag mode changes */
+@@ -1023,6 +1060,36 @@
+ }
+ 
+ 
++static int32_t
++get_layer_margin (PhocDraggableLayerSurface *drag_surface)
++{
++  struct wlr_layer_surface_v1 *wlr_layer_surface = drag_surface->layer_surface->layer_surface;
++
++  switch (wlr_layer_surface->current.anchor) {
++  case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_TOP:
++    return wlr_layer_surface->current.margin.top;
++  case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_BOTTOM:
++    return wlr_layer_surface->current.margin.bottom;
++  case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_LEFT:
++    return wlr_layer_surface->current.margin.left;
++  case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_RIGHT:
++    return wlr_layer_surface->current.margin.right;
++  default:
++    g_assert_not_reached ();
++  }
++}
++
++
++static int
++get_exclusive_zone (PhocDraggableLayerSurface *drag_surface, int margin)
++{
++  if (phoc_layer_surface_is_sheet (drag_surface->layer_surface))
++    return 0;
++
++  return -margin + drag_surface->current.exclusive;
++}
++
++
+ static void
+ apply_margin (PhocDraggableLayerSurface *drag_surface, double margin)
+ {
+@@ -1032,6 +1099,7 @@
+   /* The client is not supposed to update margin or exclusive zone so
+    * keep current and pending in sync */
+   g_debug ("%s: margin: %f %f", __func__, drag_surface->drag.anim_t, margin);
++  drag_surface->drag.margin = margin;
+   switch (wlr_layer_surface->current.anchor) {
+   case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_TOP:
+     wlr_layer_surface->current.margin.top = (int32_t)margin;
+@@ -1049,7 +1117,7 @@
+     g_assert_not_reached ();
+     break;
+   }
+-  wlr_layer_surface->current.exclusive_zone = -margin + drag_surface->current.exclusive;
++  wlr_layer_surface->current.exclusive_zone = get_exclusive_zone (drag_surface, margin);
+ 
+   wlr_layer_surface->pending.margin.top = wlr_layer_surface->current.margin.top;
+   wlr_layer_surface->pending.margin.bottom = wlr_layer_surface->current.margin.bottom;
+@@ -1082,6 +1150,40 @@
+ }
+ 
+ 
++/* Without the home surface there's nothing below the sheet, put it away at once */
++static void
++put_away_sheet (PhocOutput *output)
++{
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
++  PhocLayerSurface *layer_surface;
++
++  wl_list_for_each (layer_surface, &output->layer_surfaces, link) {
++    PhocDraggableLayerSurface *drag_surface;
++
++    if (!phoc_layer_surface_is_sheet (layer_surface))
++      continue;
++
++    drag_surface = phoc_desktop_get_draggable_layer_surface (desktop, layer_surface);
++    if (!drag_surface)
++      continue;
++
++    if (drag_surface->state == PHOC_DRAGGABLE_SURFACE_STATE_NONE &&
++        !phoc_draggable_layer_surface_is_unfolded (drag_surface))
++      continue;
++
++    if (drag_surface->drag.anim_id) {
++      phoc_animatable_remove_frame_callback (PHOC_ANIMATABLE (layer_surface), drag_surface->drag.anim_id);
++      drag_surface->drag.anim_id = 0;
++    }
++    drag_surface->drag.velocity = 0;
++    drag_surface->drag.last_state = ZPHOC_DRAGGABLE_LAYER_SURFACE_V1_DRAG_END_STATE_FOLDED;
++    apply_state (drag_surface, PHOC_DRAGGABLE_SURFACE_STATE_NONE);
++    apply_margin (drag_surface, drag_surface->current.folded);
++    zphoc_draggable_layer_surface_v1_send_drag_end (drag_surface->resource, drag_surface->drag.last_state);
++  }
++}
++
++
+ static gboolean
+ on_output_frame_callback (PhocAnimatable *animatable, guint64 last_frame, gpointer user_data)
+ 
+@@ -1089,8 +1191,7 @@
+   PhocDraggableLayerSurface *drag_surface = user_data;
+   PhocLayerSurface *layer_surface;
+   PhocOutput *output;
+-  struct wlr_layer_surface_v1 *wlr_layer_surface;
+-  double margin, distance;
++  double margin, t, distance;
+   bool done;
+ 
+   g_assert (drag_surface);
+@@ -1100,34 +1201,26 @@
+   g_assert (layer_surface == drag_surface->layer_surface);
+ 
+   g_assert (drag_surface->state == PHOC_DRAGGABLE_SURFACE_STATE_ANIMATING);
+-  wlr_layer_surface = drag_surface->layer_surface->layer_surface;
+   output = phoc_layer_surface_get_output (layer_surface);
+ 
+   if (output == NULL)
+     return G_SOURCE_REMOVE;
+ 
+-  switch (wlr_layer_surface->current.anchor) {
+-  case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_TOP:
+-    margin = (int32_t)wlr_layer_surface->current.margin.top;
+-    break;
+-  case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_BOTTOM:
+-    margin = (int32_t)wlr_layer_surface->current.margin.bottom;
+-    break;
+-  case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_LEFT:
+-    margin = (int32_t)wlr_layer_surface->current.margin.left;
+-    break;
+-  case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_RIGHT:
+-    margin = (int32_t)wlr_layer_surface->current.margin.right;
+-    break;
+-  default:
+-    g_assert_not_reached ();
+-    break;
+-  }
+-
+-  done = (drag_surface->drag.anim_dir == ANIM_DIR_IN && margin <= drag_surface->drag.anim_end) ||
+-    (drag_surface->drag.anim_dir == ANIM_DIR_OUT && margin >= drag_surface->drag.anim_end);
++  t = drag_surface->drag.anim_t;
++  t += phoc_motion_quantize (output, g_get_monotonic_time () - (gint64)last_frame) / G_USEC_PER_SEC;
++  drag_surface->drag.anim_t = t;
++
++  /* A critically damped spring: starts with the finger's speed and comes to rest without swinging */
++  distance = (drag_surface->drag.anim_distance +
++              (drag_surface->drag.anim_velocity + SPRING_OMEGA * drag_surface->drag.anim_distance) * t) *
++    exp (-SPRING_OMEGA * t);
++
++  /* With enough speed it would shoot over the rest position */
++  done = fabs (distance) < SPRING_REST ||
++    signbit (distance) != signbit (drag_surface->drag.anim_distance);
+ 
+   if (done) {
++    margin = drag_surface->drag.anim_end;
+     g_debug ("Ending animation for %p, margin: %f", drag_surface, margin);
+ 
+     switch (drag_surface->drag.anim_dir) {
+@@ -1140,27 +1233,16 @@
+     default:
+       g_assert_not_reached ();
+     }
+-    margin = drag_surface->drag.anim_end;
++    if (drag_surface->drag.anim_dir == ANIM_DIR_IN &&
++        g_strcmp0 (phoc_layer_surface_get_namespace (layer_surface), "phosh home") == 0)
++      put_away_sheet (output);
++
+     zphoc_draggable_layer_surface_v1_send_drag_end (drag_surface->resource, drag_surface->drag.last_state);
+     apply_state (drag_surface, PHOC_DRAGGABLE_SURFACE_STATE_NONE);
+     drag_surface->drag.anim_id = 0;
++    drag_surface->drag.velocity = 0;
+   } else {
+-    gint64 now = g_get_monotonic_time ();
+-
+-    drag_surface->drag.anim_t += ((float)(now - last_frame)) / drag_surface->drag.anim_duration;
+-    if (drag_surface->drag.anim_t > 1.0)
+-      drag_surface->drag.anim_t = 1.0;
+-
+-    distance = (drag_surface->drag.anim_end - drag_surface->drag.anim_start) *
+-      phoc_easing_ease (PHOC_EASING_EASE_OUT_CUBIC, drag_surface->drag.anim_t);
+-    switch (drag_surface->drag.anim_dir) {
+-    case ANIM_DIR_OUT:
+-    case ANIM_DIR_IN:
+-      margin = drag_surface->drag.anim_start + distance;
+-      break;
+-    default:
+-      g_assert_not_reached ();
+-    }
++    margin = drag_surface->drag.anim_end + distance;
+     zphoc_draggable_layer_surface_v1_send_dragged (drag_surface->resource, (int32_t)margin);
+   }
+ 
+@@ -1177,50 +1259,40 @@
+ phoc_draggable_layer_surface_slide (PhocDraggableLayerSurface *drag_surface, PhocAnimDir anim_dir)
+ {
+   struct wlr_layer_surface_v1 *wlr_layer_surface;
+-  double margin;
+-  struct wlr_output *wlr_output;
++  double margin, velocity, towards;
+ 
+   if (drag_surface->layer_surface == NULL)
+     return;
+ 
+   wlr_layer_surface = drag_surface->layer_surface->layer_surface;
+-  wlr_output = wlr_layer_surface->output;
+-
+-  if (wlr_output == NULL)
++  if (wlr_layer_surface->output == NULL)
+     return;
+ 
+-  switch (wlr_layer_surface->current.anchor) {
+-  case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_TOP:
+-    margin = (double)(int32_t)wlr_layer_surface->current.margin.top;
+-    break;
+-  case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_BOTTOM:
+-    margin = (double)(int32_t)wlr_layer_surface->current.margin.bottom;
+-    break;
+-  case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_LEFT:
+-    margin = (double)(int32_t)wlr_layer_surface->current.margin.left;
+-    break;
+-  case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_RIGHT:
+-    margin = (double)(int32_t)wlr_layer_surface->current.margin.right;
+-    break;
+-  default:
+-    g_assert_not_reached ();
+-    break;
+-  }
++  if (phoc_draggable_layer_surface_is_moving (drag_surface))
++    margin = drag_surface->drag.margin;
++  else
++    margin = get_layer_margin (drag_surface);
+ 
+   drag_surface->drag.anim_t = 0;
+-  drag_surface->drag.anim_start = margin;
+   drag_surface->drag.anim_dir = anim_dir;
+   drag_surface->drag.anim_end = (anim_dir == ANIM_DIR_OUT) ?
+     drag_surface->current.unfolded : drag_surface->current.folded;
+-  drag_surface->drag.anim_duration = SLIDE_ANIM_DURATION_MS * 1000 *
+-    cbrt (ABS (drag_surface->drag.anim_end - drag_surface->drag.anim_start) /
+-          (float) ABS (drag_surface->current.unfolded - drag_surface->current.folded));
++  drag_surface->drag.anim_distance = margin - drag_surface->drag.anim_end;
+ 
+-  apply_state (drag_surface, PHOC_DRAGGABLE_SURFACE_STATE_ANIMATING);
++  /* Go on with the speed the finger had. Without a finger it starts right away rather than
++   * getting up to speed first. */
++  velocity = drag_surface->drag.velocity;
++  towards = -SPRING_OMEGA * 0.9 * drag_surface->drag.anim_distance;
++  if (velocity * towards >= 0 && fabs (velocity) < fabs (towards))
++    velocity = towards;
++  drag_surface->drag.anim_velocity = velocity;
++  drag_surface->drag.velocity = 0;
+ 
+-  g_debug ("%s: start: %d, end: %d dir: %d", __func__,
+-           drag_surface->drag.anim_start, drag_surface->drag.anim_end, drag_surface->drag.anim_dir);
++  apply_state (drag_surface, PHOC_DRAGGABLE_SURFACE_STATE_ANIMATING);
+ 
++  g_debug ("%s: distance: %f, velocity %f, end: %d dir: %d", __func__,
++           drag_surface->drag.anim_distance, velocity,
++           drag_surface->drag.anim_end, drag_surface->drag.anim_dir);
+ 
+   if (drag_surface->drag.anim_id) {
+     phoc_animatable_remove_frame_callback (PHOC_ANIMATABLE (drag_surface->layer_surface),
+@@ -1235,6 +1307,74 @@
+ 
+ 
+ /**
++ * phoc_draggable_layer_surface_is_moving:
++ * @drag_surface: The draggable layer surface
++ *
++ * Returns: Whether a finger or an animation moves the surface
++ */
++gboolean
++phoc_draggable_layer_surface_is_moving (PhocDraggableLayerSurface *drag_surface)
++{
++  return drag_surface->state == PHOC_DRAGGABLE_SURFACE_STATE_ANIMATING ||
++    drag_surface->state == PHOC_DRAGGABLE_SURFACE_STATE_DRAGGING;
++}
++
++
++/**
++ * phoc_draggable_layer_surface_is_unfolding:
++ * @drag_surface: The draggable layer surface
++ *
++ * Returns: Whether an animation moves the surface to its unfolded state
++ */
++gboolean
++phoc_draggable_layer_surface_is_unfolding (PhocDraggableLayerSurface *drag_surface)
++{
++  return drag_surface->state == PHOC_DRAGGABLE_SURFACE_STATE_ANIMATING &&
++    drag_surface->drag.anim_dir == ANIM_DIR_OUT;
++}
++
++
++/**
++ * phoc_draggable_layer_surface_get_progress:
++ * @drag_surface: The draggable layer surface
++ *
++ * Returns: `0.0` when folded, `1.0` when unfolded
++ */
++double
++phoc_draggable_layer_surface_get_progress (PhocDraggableLayerSurface *drag_surface)
++{
++  double all = drag_surface->current.unfolded - drag_surface->current.folded;
++
++  if (G_APPROX_VALUE (all, 0.0, FLT_EPSILON))
++    return 0.0;
++
++  return (drag_surface->drag.margin - drag_surface->current.folded) / all;
++}
++
++
++/**
++ * phoc_draggable_layer_surface_get_offset:
++ * @drag_surface: The draggable layer surface
++ *
++ * Returns: How much further down the surface is than what the layout says, less than one layout pixel
++ */
++double
++phoc_draggable_layer_surface_get_offset (PhocDraggableLayerSurface *drag_surface)
++{
++  double offset = drag_surface->drag.margin - get_layer_margin (drag_surface);
++
++  switch (drag_surface->layer_surface->layer_surface->current.anchor) {
++  case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_TOP:
++    return offset;
++  case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_BOTTOM:
++    return -offset;
++  default:
++    return 0.0;
++  }
++}
++
++
++/**
+  * phoc_draggable_layer_surface_get_layer_surface:
+  * @drag_surface: The draggable layer surface
+  *
+@@ -1281,11 +1421,19 @@
+   struct wlr_output *wlr_output = wlr_layer_surface->output;
+   PhocOutput *output;
+   int32_t *target;
+-  int32_t margin = 0;
++  double margin = 0;
++  gint64 now = g_get_monotonic_time ();
+ 
+   output = PHOC_OUTPUT (wlr_output->data);
+   g_assert (PHOC_IS_OUTPUT (output));
+ 
++  if (drag_surface->state != PHOC_DRAGGABLE_SURFACE_STATE_DRAGGING) {
++    drag_surface->drag.accept_x = off_x;
++    drag_surface->drag.accept_y = off_y;
++  }
++  off_x -= drag_surface->drag.accept_x;
++  off_y -= drag_surface->drag.accept_y;
++
+   switch (wlr_layer_surface->current.anchor) {
+   case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_TOP:
+     target = &wlr_layer_surface->current.margin.top;
+@@ -1308,7 +1456,7 @@
+     break;
+   }
+ 
+-  g_debug ("%s: %f,%f, margin %d", __func__, off_x, off_y, margin);
++  g_debug ("%s: %f,%f, margin %f", __func__, off_x, off_y, margin);
+ 
+   if (margin >= drag_surface->current.unfolded)
+     margin = drag_surface->current.unfolded;
+@@ -1316,8 +1464,23 @@
+   if (margin <= drag_surface->current.folded)
+     margin = drag_surface->current.folded;
+ 
++  if (drag_surface->state != PHOC_DRAGGABLE_SURFACE_STATE_DRAGGING) {
++    drag_surface->drag.velocity = 0;
++    drag_surface->drag.when = now;
++    drag_surface->drag.when_margin = margin;
++  } else if (!drag_surface->drag.only_shown && now - drag_surface->drag.when > 2000) {
++    double dt = (now - drag_surface->drag.when) / (double) G_USEC_PER_SEC;
++    double weight = MIN (1.0, dt / 0.03);
++
++    drag_surface->drag.velocity +=
++      weight * ((margin - drag_surface->drag.when_margin) / dt - drag_surface->drag.velocity);
++    drag_surface->drag.when = now;
++    drag_surface->drag.when_margin = margin;
++  }
++  drag_surface->drag.margin = margin;
++
+   *target = margin;
+-  wlr_layer_surface->current.exclusive_zone = -margin + drag_surface->current.exclusive;
++  wlr_layer_surface->current.exclusive_zone = get_exclusive_zone (drag_surface, *target);
+ 
+   wlr_layer_surface->pending.margin.top = wlr_layer_surface->current.margin.top;
+   wlr_layer_surface->pending.margin.bottom = wlr_layer_surface->current.margin.bottom;
+@@ -1325,7 +1488,7 @@
+   wlr_layer_surface->pending.margin.right = wlr_layer_surface->current.margin.right;
+   wlr_layer_surface->pending.exclusive_zone = wlr_layer_surface->current.exclusive_zone;
+ 
+-  zphoc_draggable_layer_surface_v1_send_dragged (drag_surface->resource, margin);
++  zphoc_draggable_layer_surface_v1_send_dragged (drag_surface->resource, *target);
+   phoc_layer_shell_arrange (output);
+ 
+   /* FIXME: way too much damage */
+@@ -1371,32 +1534,18 @@
+ 
+ 
+ PhocDraggableSurfaceState
+-phoc_draggable_layer_surface_drag_start (PhocDraggableLayerSurface *drag_surface, double lx, double ly)
++phoc_draggable_layer_surface_drag_start (PhocDraggableLayerSurface *drag_surface,
++                                         double                     lx,
++                                         double                     ly,
++                                         gboolean                   anywhere)
+ {
+-  struct wlr_layer_surface_v1 *wlr_layer_surface = drag_surface->layer_surface->layer_surface;
+   bool is_handle = false;
+-  int32_t start_margin;
++  double start_margin;
+ 
+   if (drag_surface->current.drag_mode == ZPHOC_DRAGGABLE_LAYER_SURFACE_V1_DRAG_MODE_NONE)
+     return PHOC_DRAGGABLE_SURFACE_STATE_REJECTED;
+ 
+-  switch (wlr_layer_surface->current.anchor) {
+-  case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_TOP:
+-    start_margin = (int32_t)wlr_layer_surface->current.margin.top;
+-    break;
+-  case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_BOTTOM:
+-    start_margin = (int32_t)wlr_layer_surface->current.margin.bottom;
+-    break;
+-  case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_LEFT:
+-    start_margin = (int32_t)wlr_layer_surface->current.margin.left;
+-    break;
+-  case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_RIGHT:
+-    start_margin = (int32_t)wlr_layer_surface->current.margin.right;
+-    break;
+-  default:
+-    g_assert_not_reached ();
+-    break;
+-  }
++  start_margin = get_layer_margin (drag_surface);
+   is_handle = point_is_handle (drag_surface, lx, ly);
+ 
+   /* The user "caught" the surface during an animation */
+@@ -1405,7 +1554,7 @@
+       phoc_animatable_remove_frame_callback (PHOC_ANIMATABLE (drag_surface->layer_surface),
+                                              drag_surface->drag.anim_id);
+     }
+-    drag_surface->drag.start_margin = start_margin;
++    drag_surface->drag.start_margin = drag_surface->drag.margin;
+     drag_surface->drag.anim_id = 0;
+     accept_drag (drag_surface, 0, 0);
+     return drag_surface->state;
+@@ -1416,11 +1565,11 @@
+   drag_surface->drag.start_margin = start_margin;
+ 
+   if (drag_surface->current.drag_mode == ZPHOC_DRAGGABLE_LAYER_SURFACE_V1_DRAG_MODE_HANDLE) {
+-    if (!is_handle)
++    if (!is_handle && !anywhere)
+       return PHOC_DRAGGABLE_SURFACE_STATE_REJECTED;
+   }
+ 
+-  g_debug ("%s: %f,%f, margin: %d", __func__, lx, ly, drag_surface->drag.start_margin);
++  g_debug ("%s: %f,%f, margin: %f", __func__, lx, ly, drag_surface->drag.start_margin);
+ 
+   drag_surface->drag.pending_accept = 0;
+   drag_surface->drag.pending_reject = 0;
+@@ -1457,11 +1606,10 @@
+   struct wlr_output *wlr_output = wlr_layer_surface->output;
+   bool accept;
+ 
++  /* Something else moves it by now */
+   if (drag_surface->state != PHOC_DRAGGABLE_SURFACE_STATE_PENDING &&
+-      drag_surface->state != PHOC_DRAGGABLE_SURFACE_STATE_DRAGGING) {
+-    apply_state (drag_surface, PHOC_DRAGGABLE_SURFACE_STATE_REJECTED);
+-    return drag_surface->state;
+-  }
++      drag_surface->state != PHOC_DRAGGABLE_SURFACE_STATE_DRAGGING)
++    return PHOC_DRAGGABLE_SURFACE_STATE_REJECTED;
+ 
+   if (!wlr_output) {
+     apply_state (drag_surface, PHOC_DRAGGABLE_SURFACE_STATE_REJECTED);
+@@ -1507,6 +1655,16 @@
+     break;
+   }
+ 
++  /* The running apps on the sheet move sideways, wait until it's clear what the finger does */
++  if (drag_surface->state == PHOC_DRAGGABLE_SURFACE_STATE_PENDING &&
++      phoc_layer_surface_is_sheet (drag_surface->layer_surface) && fabs (off_x) > fabs (off_y))
++    return drag_surface->state;
++
++  /* A swipe down has nothing to do with a sheet that's out of sight */
++  if (phoc_layer_surface_is_sheet (drag_surface->layer_surface) &&
++      !phoc_draggable_layer_surface_is_unfolded (drag_surface) && off_y > 0)
++    accept = false;
++
+   /* Moved far enough but is it the right direction when unfolded? */
+   if (drag_surface->state == PHOC_DRAGGABLE_SURFACE_STATE_PENDING && !accept) {
+     apply_state (drag_surface, PHOC_DRAGGABLE_SURFACE_STATE_REJECTED);
+@@ -1519,6 +1677,27 @@
+ }
+ 
+ 
++/**
++ * phoc_draggable_layer_surface_drag_show:
++ * @drag_surface: The surface that is dragged
++ * @off_x: Where the finger is
++ * @off_y: Where the finger is
++ *
++ * Where the finger is when the next image is shown. That's between two reports about
++ * the finger, so it says nothing about how fast that moves.
++ */
++void
++phoc_draggable_layer_surface_drag_show (PhocDraggableLayerSurface *drag_surface, double off_x, double off_y)
++{
++  if (drag_surface->state != PHOC_DRAGGABLE_SURFACE_STATE_DRAGGING)
++    return;
++
++  drag_surface->drag.only_shown = TRUE;
++  phoc_draggable_layer_surface_drag_update (drag_surface, off_x, off_y);
++  drag_surface->drag.only_shown = FALSE;
++}
++
++
+ static gboolean
+ hit_threshold (PhocDraggableLayerSurface *drag_surface)
+ {
+@@ -1570,6 +1749,17 @@
+   struct wlr_layer_surface_v1 *wlr_layer_surface = drag_surface->layer_surface->layer_surface;
+   struct wlr_output *wlr_output = wlr_layer_surface->output;
+ 
++  /* It didn't move yet, so there's nothing to finish */
++  if (drag_surface->state == PHOC_DRAGGABLE_SURFACE_STATE_PENDING ||
++      drag_surface->state == PHOC_DRAGGABLE_SURFACE_STATE_REJECTED) {
++    apply_state (drag_surface, PHOC_DRAGGABLE_SURFACE_STATE_NONE);
++    return;
++  }
++
++  /* Something else moves it by now */
++  if (drag_surface->state != PHOC_DRAGGABLE_SURFACE_STATE_DRAGGING)
++    return;
++
+   if (!wlr_output)
+     return;
+ 
+@@ -1584,6 +1774,10 @@
+       ANIM_DIR_IN : ANIM_DIR_OUT;
+   }
+ 
++  /* The finger rested before it was lifted */
++  if (g_get_monotonic_time () - drag_surface->drag.when > 60 * 1000)
++    drag_surface->drag.velocity = 0;
++
+   phoc_layer_shell_arrange (output);
+   drag_surface->drag.pending_accept = 0;
+   drag_surface->drag.pending_reject = 0;
+@@ -1608,6 +1802,23 @@
+ }
+ 
+ /**
++ * phoc_draggable_layer_surface_was_withdrawn:
++ * @drag_surface: The drag surface
++ *
++ * The client can take a surface out of the game while a finger that might drag it is
++ * down already but hasn't moved far enough yet: it sets the drag mode to none. That's what
++ * the home page does when a long press picks up a widget.
++ *
++ * Returns: Whether a drag that waits for its direction shouldn't go on
++ */
++gboolean
++phoc_draggable_layer_surface_was_withdrawn (PhocDraggableLayerSurface *drag_surface)
++{
++  return drag_surface->state == PHOC_DRAGGABLE_SURFACE_STATE_PENDING &&
++    drag_surface->current.drag_mode == ZPHOC_DRAGGABLE_LAYER_SURFACE_V1_DRAG_MODE_NONE;
++}
++
++/**
+  * phoc_draggable_layer_surface_fling:
+  * @drag_surface: The drag surface
+  * @lx: The location where the fling happened
+@@ -1635,8 +1846,8 @@
+   g_assert (PHOC_IS_LAYER_SURFACE (drag_surface->layer_surface));
+   wlr_layer_surface = drag_surface->layer_surface->layer_surface;
+ 
+-  /* Only accept fling in the drag area */
+-  if (!point_is_handle (drag_surface, lx, ly))
++  /* Only accept fling in the drag area unless the finger moved the surface already */
++  if (!phoc_draggable_layer_surface_is_moving (drag_surface) && !point_is_handle (drag_surface, lx, ly))
+     return FALSE;
+ 
+   /* Reject too low velocity */
+@@ -1683,6 +1894,15 @@
+   }
+ 
+   g_debug ("Fling surface with %f",vy);
++  /* The surface goes on with the speed of the finger */
++  switch (wlr_layer_surface->current.anchor) {
++  case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_BOTTOM:
++  case PHOC_LAYER_SHELL_EFFECT_DRAG_FROM_RIGHT:
++    drag_surface->drag.velocity = -v;
++    break;
++  default:
++    drag_surface->drag.velocity = v;
++  }
+   phoc_draggable_layer_surface_slide (drag_surface, dir);
+ 
+   return TRUE;
+@@ -1709,6 +1929,22 @@
+ }
+ 
+ /**
++ * phoc_layer_shell_effects_has_draggable_layer_surface:
++ * @self: The effects object that tracks the surfaces
++ * @drag_surface: The draggable layer surface, possibly gone already
++ *
++ * Returns: Whether the draggable layer surface still exists
++ */
++gboolean
++phoc_layer_shell_effects_has_draggable_layer_surface (PhocLayerShellEffects     *self,
++                                                      PhocDraggableLayerSurface *drag_surface)
++{
++  g_return_val_if_fail (PHOC_IS_LAYER_SHELL_EFFECTS (self), FALSE);
++
++  return drag_surface && g_slist_find (self->drag_surfaces, drag_surface) && drag_surface->layer_surface;
++}
++
++/**
+  * phoc_layer_shell_effects_get_layer_surface_stacks:
+  * @self: The effects object that tracks the layer surface stacks
+  *
+--- a/src/layer-shell-effects.h
++++ b/src/layer-shell-effects.h
+@@ -75,13 +75,20 @@
+ PhocDraggableLayerSurface *phoc_layer_shell_effects_get_draggable_layer_surface_from_layer_surface (
+   PhocLayerShellEffects *self, PhocLayerSurface *layer_surface);
+ 
++gboolean phoc_layer_shell_effects_has_draggable_layer_surface (PhocLayerShellEffects     *self,
++                                                               PhocDraggableLayerSurface *drag_surface);
++
+ PhocLayerSurface        *phoc_draggable_layer_surface_get_layer_surface (PhocDraggableLayerSurface *drag_surface);
+ PhocDraggableSurfaceState phoc_draggable_layer_surface_drag_start  (PhocDraggableLayerSurface *drag_surface,
+                                                                     double                     lx,
+-                                                                    double                     ly);
++                                                                    double                     ly,
++                                                                    gboolean                   anywhere);
+ PhocDraggableSurfaceState phoc_draggable_layer_surface_drag_update (PhocDraggableLayerSurface *drag_surface,
+                                                                     double                     lx,
+                                                                     double                     ly);
++void                     phoc_draggable_layer_surface_drag_show   (PhocDraggableLayerSurface  *drag_surface,
++                                                                    double                      off_x,
++                                                                    double                      off_y);
+ void                     phoc_draggable_layer_surface_drag_end    (PhocDraggableLayerSurface  *drag_surface,
+                                                                    double                      lx,
+                                                                    double                      ly);
+@@ -95,6 +102,11 @@
+ 
+ PhocDraggableSurfaceState phoc_draggable_layer_surface_get_state (PhocDraggableLayerSurface *drag_surface);
+ gboolean                  phoc_draggable_layer_surface_is_unfolded (PhocDraggableLayerSurface *drag_surface);
++gboolean                  phoc_draggable_layer_surface_was_withdrawn (PhocDraggableLayerSurface *drag_surface);
++gboolean                  phoc_draggable_layer_surface_is_moving (PhocDraggableLayerSurface *drag_surface);
++gboolean                  phoc_draggable_layer_surface_is_unfolding (PhocDraggableLayerSurface *drag_surface);
++double                    phoc_draggable_layer_surface_get_progress (PhocDraggableLayerSurface *drag_surface);
++double                    phoc_draggable_layer_surface_get_offset (PhocDraggableLayerSurface *drag_surface);
+ 
+ /* Alpha */
+ PhocLayerSurface         *phoc_alpha_layer_surface_get_layer_surface (PhocAlphaLayerSurface *alpha_surface);
+--- a/src/layer-surface.c
++++ b/src/layer-surface.c
+@@ -15,6 +15,7 @@
+ #include "layer-surface.h"
+ #include "layer-shell.h"
+ #include "layout-transaction.h"
++#include "motion.h"
+ #include "output.h"
+ #include "xdg-popup.h"
+ #include "server.h"
+@@ -147,6 +148,53 @@
+ 
+ /* ))) */
+ 
++/**
++ * phoc_layer_surface_is_sheet:
++ * @self: The layer surface
++ *
++ * The surface with the shell's apps lies above the home surface once it's moved in. It covers all space down to the
++ * edge of the display and doesn't reserve any.
++ *
++ * Returns: Whether this is that surface
++ */
++gboolean
++phoc_layer_surface_is_sheet (PhocLayerSurface *self)
++{
++  return g_strcmp0 (self->layer_surface->namespace, "phosh apps") == 0;
++}
++
++
++static gboolean
++on_hidden_frame (gpointer data)
++{
++  PhocLayerSurface *self = PHOC_LAYER_SURFACE (data);
++  struct timespec now;
++
++  self->hidden_frame_id = 0;
++  clock_gettime (CLOCK_MONOTONIC, &now);
++  wlr_surface_send_frame_done (self->layer_surface->surface, &now);
++
++  return G_SOURCE_REMOVE;
++}
++
++
++/* Keep on drawing (slowly) while the sheet is out of sight so it's up to date when it moves in */
++static void
++schedule_hidden_frame (PhocLayerSurface *self, PhocOutput *output)
++{
++  int width, height;
++
++  if (self->hidden_frame_id || !self->mapped || !phoc_layer_surface_is_sheet (self))
++    return;
++
++  wlr_output_effective_resolution (output->wlr_output, &width, &height);
++  if (self->geo.y < height)
++    return;
++
++  self->hidden_frame_id = g_timeout_add (50, on_hidden_frame, self);
++}
++
++
+ static void
+ phoc_layer_surface_apply_damage (PhocLayerSurface *self)
+ {
+@@ -210,6 +258,19 @@
+ }
+ 
+ 
++/* The others don't need to wait for this one (any longer) */
++static void
++leave_transaction (PhocLayerSurface *self)
++{
++  if (!self->pending_serial)
++    return;
++
++  self->pending_serial = 0;
++  phoc_layout_transaction_notify_layer_configured (phoc_layout_transaction_get_default (),
++                                                   self->transaction_id);
++}
++
++
+ static void
+ handle_surface_commit (struct wl_listener *listener, void *data)
+ {
+@@ -275,11 +336,12 @@
+   if (layer_changed || exclusive_zone_changed)
+     phoc_output_set_layer_dirty (output, self->layer);
+ 
++  schedule_hidden_frame (self, output);
++
+   if (self->pending_serial &&
+       self->layer_surface->current.configure_serial >= self->pending_serial) {
+     g_debug ("layer-surface ack'ed serial %d", self->layer_surface->current.configure_serial);
+-    phoc_layout_transaction_notify_layer_configured (phoc_layout_transaction_get_default ());
+-    self->pending_serial = 0;
++    leave_transaction (self);
+   }
+ }
+ 
+@@ -344,6 +406,7 @@
+ 
+   phoc_layer_shell_arrange (output);
+   phoc_layer_shell_update_focus ();
++  phoc_motion_layer_mapped (self);
+ }
+ 
+ 
+@@ -372,7 +435,9 @@
+   PhocLayerSurface *self = wl_container_of (listener, self, unmap);
+   PhocOutput *output = phoc_layer_surface_get_output (self);
+ 
++  phoc_motion_layer_unmapped (self);
+   self->mapped = false;
++  g_clear_handle_id (&self->hidden_frame_id, g_source_remove);
+ 
+   wl_list_remove (&self->new_subsurface.link);
+   phoc_layer_surface_drop_child_surfaces (self);
+@@ -385,6 +450,9 @@
+     phoc_output_set_layer_dirty (output, self->layer);
+   }
+   phoc_layer_shell_update_focus ();
++
++  /* Nobody will answer anymore */
++  leave_transaction (self);
+ }
+ 
+ 
+@@ -487,6 +555,7 @@
+ 
+   g_assert (!self->layer_surface->surface->mapped);
+ 
++  g_clear_handle_id (&self->hidden_frame_id, g_source_remove);
+   wl_list_remove (&self->link);
+   if (output)
+     phoc_output_set_layer_dirty (output, self->layer);
+@@ -503,6 +572,8 @@
+     wl_list_remove (&self->output_destroy.link);
+   }
+ 
++  leave_transaction (self);
++
+   G_OBJECT_CLASS (phoc_layer_surface_parent_class)->finalize (object);
+ }
+ 
+@@ -711,16 +782,24 @@
+ void
+ phoc_layer_surface_send_configure (PhocLayerSurface *self)
+ {
++  PhocLayoutTransaction *transaction = phoc_layout_transaction_get_default ();
+   guint32 pending_serial;
++
+   g_assert (PHOC_IS_LAYER_SURFACE (self));
+ 
+   /* We're not part of a transaction yet but need to */
+-  if (!self->pending_serial)
+-    phoc_layout_transaction_add_layer_dirty (phoc_layout_transaction_get_default ());
++  if (!self->pending_serial || self->transaction_id != phoc_layout_transaction_get_id (transaction))
++    self->transaction_id = phoc_layout_transaction_add_layer_dirty (transaction);
+ 
+   pending_serial = wlr_layer_surface_v1_configure (self->layer_surface,
+                                                    self->geo.width,
+                                                    self->geo.height);
++  /* It might still wait for a frame from before it moved out of sight and wouldn't draw at the new size */
++  if (self->mapped && phoc_layer_surface_is_sheet (self)) {
++    g_clear_handle_id (&self->hidden_frame_id, g_source_remove);
++    self->hidden_frame_id = g_timeout_add (5, on_hidden_frame, self);
++  }
++
+   g_debug ("Layersurface %p: current pending serial: %d, new pending serial %d",
+            self,
+            self->pending_serial,
+--- a/src/layer-surface.h
++++ b/src/layer-surface.h
+@@ -43,6 +43,9 @@
+   GSList            *child_surfaces;
+   /* Last not yet ACKed serial */
+   uint32_t           pending_serial;
++  guint              transaction_id;
++  /* Frame callback of a surface that's out of sight */
++  guint              hidden_frame_id;
+ };
+ 
+ PhocLayerSurface *phoc_layer_surface_new (struct wlr_layer_surface_v1 *layer_surface);
+@@ -53,6 +56,7 @@
+ enum zwlr_layer_shell_v1_layer
+                   phoc_layer_surface_get_layer (PhocLayerSurface *self);
+ gboolean          phoc_layer_surface_get_mapped (PhocLayerSurface *self);
++gboolean          phoc_layer_surface_is_sheet (PhocLayerSurface *self);
+ gboolean          phoc_layer_surface_covers_output (PhocLayerSurface *self);
+ struct wlr_box    phoc_layer_surface_get_geometry (PhocLayerSurface *self);
+ 
+--- a/src/layout-transaction.c
++++ b/src/layout-transaction.c
+@@ -34,6 +34,8 @@
+   gint64                starttime;
+   guint                 pending_layer_configures;
+   guint                 layer_timer_id;
++  /* Changes when a transaction is given up */
++  guint                 id;
+ };
+ G_DEFINE_TYPE (PhocLayoutTransaction, phoc_layout_transaction, G_TYPE_OBJECT)
+ 
+@@ -53,6 +55,7 @@
+   apply_transaction (self);
+ 
+   self->pending_layer_configures = 0;
++  self->id++;
+   g_object_notify_by_pspec (G_OBJECT (self), props[PROP_ACTIVE]);
+ }
+ 
+@@ -169,8 +172,10 @@
+  * Invoked by layer surfaces when they want to become part of
+  * a layout transaction. If the number of outstanding configures isn't
+  * 0 we consider the transaction dirty (in progress).
++ *
++ * Returns: The id to pass to [method@LayoutTransaction.notify_layer_configured]
+  */
+-void
++guint
+ phoc_layout_transaction_add_layer_dirty (PhocLayoutTransaction *self)
+ {
+   g_assert (PHOC_IS_LAYOUT_TRANSACTION (self));
+@@ -178,7 +183,7 @@
+   self->pending_layer_configures++;
+   if (self->pending_layer_configures > 1) {
+     g_debug ("Layout transaction, adding %dth pending configure", self->pending_layer_configures);
+-    return;
++    return self->id;
+   }
+ 
+   /* Outstanding configures. Transaction started */
+@@ -187,23 +192,47 @@
+   self->layer_timer_id = g_timeout_add_once (TIMEOUT_LAYER_MS, on_timeout_expired, self);
+   g_source_set_name_by_id (self->layer_timer_id, "[phoc] layout transaction timer");
+   g_object_notify_by_pspec (G_OBJECT (self), props[PROP_ACTIVE]);
++
++  return self->id;
++}
++
++/**
++ * phoc_layout_transaction_get_id:
++ * @self: The transaction
++ *
++ * Get the id of the current transaction. It changes when a transaction
++ * was given up as some clients didn't answer in time.
++ *
++ * Returns: The id
++ */
++guint
++phoc_layout_transaction_get_id (PhocLayoutTransaction *self)
++{
++  g_assert (PHOC_IS_LAYOUT_TRANSACTION (self));
++
++  return self->id;
+ }
+ 
+ /**
+  * phoc_layout_transaction_notify_layer_configured:
+  * @self: The transaction
++ * @id: The id gotten from [method@LayoutTransaction.add_layer_dirty]
+  *
+  * Invoked by layer surfaces when they handle a commit and
+  * they were part of a transaction. If the number of outstanding
+- * configures drops to 0 we apply the transaction.
++ * configures drops to 0 we apply the transaction. Late answers that
++ * belong to a transaction that was given up are ignored.
+  */
+ void
+-phoc_layout_transaction_notify_layer_configured (PhocLayoutTransaction *self)
++phoc_layout_transaction_notify_layer_configured (PhocLayoutTransaction *self, guint id)
+ {
+   gint64 now;
+ 
+   g_assert (PHOC_IS_LAYOUT_TRANSACTION (self));
+ 
++  if (id != self->id)
++    return;
++
+   g_return_if_fail (self->pending_layer_configures > 0);
+ 
+   self->pending_layer_configures--;
+--- a/src/layout-transaction.h
++++ b/src/layout-transaction.h
+@@ -18,7 +18,9 @@
+ PhocLayoutTransaction *
+                   phoc_layout_transaction_get_default (void);
+ gboolean          phoc_layout_transaction_is_active (PhocLayoutTransaction *self);
+-void              phoc_layout_transaction_notify_layer_configured (PhocLayoutTransaction *self);
+-void              phoc_layout_transaction_add_layer_dirty (PhocLayoutTransaction *self);
++guint             phoc_layout_transaction_get_id (PhocLayoutTransaction *self);
++void              phoc_layout_transaction_notify_layer_configured (PhocLayoutTransaction *self,
++                                                                   guint                  id);
++guint             phoc_layout_transaction_add_layer_dirty (PhocLayoutTransaction *self);
+ 
+ G_END_DECLS
+--- a/src/main.c
++++ b/src/main.c
+@@ -101,6 +101,8 @@
+     .value = PHOC_SERVER_DEBUG_FLAG_LAYER_SHELL,},
+   { .key = "no-quit",
+     .value = PHOC_SERVER_DEBUG_FLAG_NO_QUIT,},
++  { .key = "pointer-touch",
++    .value = PHOC_SERVER_DEBUG_FLAG_POINTER_TOUCH,},
+   { .key = "touch-points",
+     .value = PHOC_SERVER_DEBUG_FLAG_TOUCH_POINTS,},
+ };
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -79,6 +79,8 @@
+   'layer-surface.h',
+   'layout-transaction.c',
+   'layout-transaction.h',
++  'motion.c',
++  'motion.h',
+   'output-cutouts.c',
+   'output-cutouts.h',
+   'output-shield.c',
+--- a/src/motion.c
++++ b/src/motion.c
+@@ -0,0 +1,2666 @@
++/*
++ * Copyright (C) 2026 The Mi 9 SE Fedora port
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++#define G_LOG_DOMAIN "phoc-motion"
++
++#include "phoc-config.h"
++
++#include "desktop.h"
++#include "layer-shell-effects.h"
++#include "layer-surface.h"
++#include "motion.h"
++#include "output.h"
++#include "render-private.h"
++#include "server.h"
++#include "view.h"
++
++#include <GLES2/gl2.h>
++#include <GLES2/gl2ext.h>
++#include <wlr/render/gles2.h>
++#include <wlr/types/wlr_buffer.h>
++#include <wlr/render/swapchain.h>
++#include <wlr/types/wlr_compositor.h>
++#include <wlr/types/wlr_xdg_shell.h>
++#include <wlr/util/transform.h>
++
++#include <fcntl.h>
++#include <math.h>
++#include <unistd.h>
++
++/**
++ * PhocMotion:
++ *
++ * Movement of windows and of the shell's surfaces: apps grow out of the place that was touched and shrink when they
++ * are closed, the running app gets smaller while the home surface is pulled up or the finger swipes in from the side
++ * to go back.
++ *
++ * The programs paint their surfaces once, all movement is done here when an output is rendered, by the
++ * graphics chip. Movement only changes how surfaces are drawn: position and size for input, layout and
++ * the clients are the final ones from the start.
++ */
++
++#define OPEN_MS        280 /* out of an icon */
++#define APPEAR_MS      220 /* a window without a known origin */
++#define DIALOG_MS      160
++#define CLOSE_MS       200
++#define OSK_SHOW_MS    220
++#define OSK_HIDE_MS    160
++#define OSK_HIDE_WAIT_MS 34 /* the app draws itself in the new size meanwhile */
++#define PANEL_SHOW_MS  160 /* volume, questions, the power menu */
++#define PANEL_HIDE_MS  130
++#define NOTE_HIDE_MS   180
++#define UNLOCK_MS      260
++#define SPLASH_HIDE_MS 130
++#define SPLASH_WAIT_MS 300 /* at most, for the window of the app */
++
++#define ORIGIN_SIZE     56 /* px, as big as an app icon */
++#define ORIGIN_VALID_US (1500 * 1000)
++#define CORNER          22 /* px, about the corners of the display */
++#define BAR_HEIGHT      15 /* px, the home bar */
++#define SWITCH_MS      400
++#define SWITCH_GAP      24 /* px, between two apps */
++#define SWITCH_SCALE  0.94
++#define SWITCH_KEEP_US (4000 * 1000)
++#define UNLOCK_SCALE  0.94
++#define BACK_MS        260
++#define BACK_SCALE    0.90
++#define BACK_SHIFT      12 /* px, with the finger */
++#define BACK_TRAVEL     64 /* px, after that most of it is done */
++#define BACK_SCRIM    0.45
++#define WAKE_MS        240 /* the display was off */
++#define SCRIM_ALPHA   0.62 /* below the sheet with the apps */
++#define NUDGE_PIPE "/run/phoc-motion/pipe"
++#define TURN_MS        360 /* from upright to the side */
++#define TURN_WAIT_MS   450 /* at most, for the shell and the app in their new size */
++
++typedef enum {
++  MOTION_OPEN,
++  MOTION_APPEAR,
++  MOTION_DIALOG,
++  MOTION_CLOSE,
++  MOTION_OSK_SHOW,
++  MOTION_OSK_HIDE,
++  MOTION_OSK_BACKDROP,
++  MOTION_PANEL_SHOW,
++  MOTION_PANEL_HIDE,
++  MOTION_NOTE_HIDE,
++  MOTION_UNLOCK,
++  MOTION_SPLASH_HIDE,
++  MOTION_SWITCH,
++  MOTION_BACK,
++  MOTION_WAKE,
++  MOTION_TURN,
++} MotionKind;
++
++typedef struct {
++  struct wlr_buffer       *buffer;
++  struct wlr_texture      *texture;
++  struct wlr_fbox          src;
++  struct wlr_fbox          box;
++  enum wl_output_transform transform;
++} Piece;
++
++typedef struct {
++  MotionKind      kind;
++  PhocOutput     *output;
++  gpointer        target;   /* the layer surface or view, NULL for something that is gone */
++
++  double          t, duration;
++  gboolean        started;
++  gboolean        waiting;  /* for the next view, keeps the first image until then */
++  gboolean        still;    /* only fades */
++
++  struct wlr_fbox from;     /* where it comes from */
++  struct wlr_fbox box;      /* its normal place */
++
++  /* What's left to show of a surface that is gone */
++  GPtrArray      *pieces;
++  PhocMotionXform begin;    /* how it was shown when it went */
++  double          alpha;
++  PhocMotionPlace place;
++} Motion;
++
++static struct {
++  GList   *motions;
++
++  gint64   view_mapped, splash_mapped; /* when the last one came up */
++
++  /* The app that came up last while the home surface goes away: where it is and the surface or view */
++  struct {
++    PhocOutput *output;
++    gpointer    target;
++  } fresh;
++
++  gboolean checked, disabled, raw;
++  double   slow;
++
++  struct {
++    double lx, ly;
++    gint64 when;
++  } touch;
++
++  /* From one app to the next one with a swipe along the home bar */
++  struct {
++    PhocOutput *output;          /* NULL when nothing moves */
++    GPtrArray  *order;           /* views, the one that was used last comes first */
++    int         index, target;   /* in `order` */
++    double      x, base, start;  /* x: how far the current app is to the right */
++    double      finger;          /* x for the last report about the finger */
++    double      velocity;        /* px per ms */
++    double      from, to;        /* when let go */
++    gint64      when, ended;
++  } sw;
++
++  /* The finger comes from the side to go back */
++  struct {
++    PhocOutput *output;          /* NULL when nothing moves */
++    gboolean    left, held;
++    double      progress, dy;    /* 0 is the normal place */
++    double      from, from_dy;   /* when let go */
++  } back;
++
++  /* The display is used the other way round now */
++  struct {
++    PhocOutput        *output;   /* NULL when nothing turns */
++    struct wlr_buffer *buffer;   /* what was on it before */
++    gboolean           arranged; /* the shell is done */
++    double             angle;    /* where the old image turns to */
++  } turn;
++
++  struct {
++    struct wlr_renderer *renderer;
++    GLuint               program[2]; /* normal and external textures */
++    GLint                rect[2], tex[2], clip[2], radius[2], alpha[2], opaque[2], size[2], sampler[2];
++    GLint                turn[2], shift[2];
++    gboolean             failed;
++  } gl;
++} self;
++
++
++/* {{{ helpers */
++
++static double
++lerp (double a, double b, double t)
++{
++  return a + (b - a) * t;
++}
++
++
++static double
++smooth (double from, double to, double x)
++{
++  double t = CLAMP ((x - from) / (to - from), 0.0, 1.0);
++
++  return t * t * (3 - 2 * t);
++}
++
++
++/* The curve x(s), y(s) of a CSS like cubic-bezier (x1, y1, x2, y2) */
++static double
++bezier (double x1, double y1, double x2, double y2, double x)
++{
++  double lo = 0, hi = 1, s = x;
++
++  if (x <= 0)
++    return 0;
++  if (x >= 1)
++    return 1;
++
++  for (int i = 0; i < 24; i++) {
++    double bx = 3 * (1 - s) * (1 - s) * s * x1 + 3 * (1 - s) * s * s * x2 + s * s * s;
++
++    if (bx < x)
++      lo = s;
++    else
++      hi = s;
++    s = (lo + hi) / 2;
++  }
++
++  return 3 * (1 - s) * (1 - s) * s * y1 + 3 * (1 - s) * s * s * y2 + s * s * s;
++}
++
++
++/* Starts fast and comes to rest slowly */
++static double
++decelerate (double t)
++{
++  return bezier (0.05, 0.7, 0.1, 1.0, t);
++}
++
++
++/* Gets going within two images, most of the way is done after a third of the time, no hard stop */
++static double
++settle (double t)
++{
++  const double k = 8.0;
++
++  return (1 - (1 + k * t) * exp (-k * t)) / (1 - (1 + k) * exp (-k));
++}
++
++
++static double
++accelerate (double t)
++{
++  return bezier (0.3, 0.0, 0.8, 0.15, t);
++}
++
++
++/**
++ * phoc_motion_is_enabled:
++ *
++ * Off when the user doesn't want animations or something else than GLES 2 draws.
++ * `PHOC_MOTION=0` switches it off, too, `PHOC_MOTION_SLOW` is a factor to look at things more closely.
++ */
++gboolean
++phoc_motion_is_enabled (void)
++{
++  PhocServer *server = phoc_server_get_default ();
++  PhocDesktop *desktop = phoc_server_get_desktop (server);
++
++  if (!self.checked) {
++    const char *env = g_getenv ("PHOC_MOTION");
++    const char *slow = g_getenv ("PHOC_MOTION_SLOW");
++
++    self.checked = TRUE;
++    self.disabled = g_strcmp0 (env, "0") == 0;
++    self.raw = g_strcmp0 (g_getenv ("PHOC_MOTION_SAMPLES"), "0") == 0;
++    self.slow = slow ? CLAMP (g_ascii_strtod (slow, NULL), 0.1, 100.0) : 1.0;
++  }
++
++  if (self.disabled || !phoc_desktop_get_enable_animations (desktop))
++    return FALSE;
++
++  return wlr_renderer_is_gles2 (phoc_renderer_get_wlr_renderer (phoc_server_get_renderer (server)));
++}
++
++
++/**
++ * phoc_motion_has_samples:
++ *
++ * Returns: Whether to work out where the finger is for every image, `PHOC_MOTION_SAMPLES=0` always takes the last report
++ */
++gboolean
++phoc_motion_has_samples (void)
++{
++  return phoc_motion_is_enabled () && !self.raw;
++}
++
++
++static double
++get_duration (MotionKind kind)
++{
++  switch (kind) {
++  case MOTION_OPEN:
++    return OPEN_MS;
++  case MOTION_APPEAR:
++    return APPEAR_MS;
++  case MOTION_DIALOG:
++    return DIALOG_MS;
++  case MOTION_CLOSE:
++    return CLOSE_MS;
++  case MOTION_OSK_SHOW:
++  case MOTION_OSK_BACKDROP:
++    return OSK_SHOW_MS;
++  case MOTION_OSK_HIDE:
++    return OSK_HIDE_MS;
++  case MOTION_PANEL_SHOW:
++    return PANEL_SHOW_MS;
++  case MOTION_PANEL_HIDE:
++    return PANEL_HIDE_MS;
++  case MOTION_NOTE_HIDE:
++    return NOTE_HIDE_MS;
++  case MOTION_UNLOCK:
++    return UNLOCK_MS;
++  case MOTION_SPLASH_HIDE:
++    return SPLASH_HIDE_MS;
++  case MOTION_SWITCH:
++    return SWITCH_MS;
++  case MOTION_BACK:
++    return BACK_MS;
++  case MOTION_WAKE:
++    return WAKE_MS;
++  case MOTION_TURN:
++    return TURN_MS;
++  default:
++    g_return_val_if_reached (0);
++  }
++}
++
++
++static void
++piece_free (Piece *piece)
++{
++  wlr_buffer_unlock (piece->buffer);
++  g_free (piece);
++}
++
++
++static void
++motion_free (Motion *motion)
++{
++  g_clear_pointer (&motion->pieces, g_ptr_array_unref);
++  g_free (motion);
++}
++
++
++/**
++ * phoc_motion_quantize:
++ * @output: The output
++ * @dt: Time since the last frame in µs
++ *
++ * What's drawn now is shown for a whole number of refresh cycles, no matter when exactly drawing started.
++ * Using the full cycles as time step keeps movement even. After a longer stall
++ * movement continues where it was rather than jumping ahead.
++ *
++ * Returns: The time step in µs
++ */
++double
++phoc_motion_quantize (PhocOutput *output, double dt)
++{
++  int refresh = output->wlr_output->refresh > 0 ? output->wlr_output->refresh : 60000;
++  double period = 1e9 / refresh;
++
++  return period * CLAMP (round (dt / period), 1, 3) / (self.checked ? self.slow : 1.0);
++}
++
++
++/* The apps come to rest with the speed that the finger had */
++static void
++switch_step (Motion *motion)
++{
++  const double w = 0.022;
++  double distance = self.sw.from - self.sw.to;
++
++  if (motion->t < motion->duration) {
++    self.sw.x = self.sw.to +
++      (distance + (self.sw.velocity + w * distance) * motion->t) * exp (-w * motion->t);
++    return;
++  }
++
++  self.sw.index = self.sw.target;
++  self.sw.x = 0;
++  self.sw.output = NULL;
++  self.sw.ended = g_get_monotonic_time ();
++}
++
++
++/* Back to the normal place without swinging past it. The last image shows it there. */
++static gboolean
++back_step (Motion *motion)
++{
++  const double w = 0.026;
++  double rest = (1 + w * motion->t) * exp (-w * motion->t);
++
++  if (self.back.progress <= 0.0) {
++    self.back.output = NULL;
++    return FALSE;
++  }
++
++  if (motion->t >= motion->duration)
++    rest = 0.0;
++  self.back.progress = self.back.from * rest;
++  self.back.dy = self.back.from_dy * rest;
++  return TRUE;
++}
++
++
++/* Draw again. When all that happens is that an app moves with the finger nothing on the
++ * display changes for others, see phoc_motion_only_moves () */
++static void
++redraw (PhocOutput *output)
++{
++  if (phoc_motion_only_moves (output))
++    wlr_output_schedule_frame (output->wlr_output);
++  else
++    phoc_output_damage_whole (output);
++}
++
++
++static void
++turn_forget (void)
++{
++  g_clear_pointer (&self.turn.buffer, wlr_buffer_unlock);
++  self.turn.output = NULL;
++}
++
++
++/* The shell and the app in front have drawn themselves for the new shape of the display */
++static gboolean
++is_turn_ready (PhocOutput *output)
++{
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
++  PhocView *view = phoc_workspace_get_view_by_index (phoc_desktop_get_active_workspace (desktop), 0);
++  struct wlr_xdg_toplevel *toplevel;
++
++  if (!self.turn.arranged)
++    return FALSE;
++
++  toplevel = view && view->wlr_surface ? wlr_xdg_toplevel_try_from_wlr_surface (view->wlr_surface) : NULL;
++
++  return !toplevel || (toplevel->current.width == toplevel->scheduled.width &&
++                       toplevel->current.height == toplevel->scheduled.height);
++}
++
++
++static gboolean
++on_frame (PhocAnimatable *animatable, guint64 last_frame, gpointer user_data)
++{
++  PhocOutput *output = PHOC_OUTPUT (animatable);
++  double dt = phoc_motion_quantize (output, g_get_monotonic_time () - (gint64)last_frame);
++  gboolean more = FALSE, only_moves = phoc_motion_only_moves (output);
++
++  for (GList *l = self.motions; l;) {
++    GList *next = l->next;
++    Motion *motion = l->data;
++
++    if (motion->output == output && motion->kind == MOTION_TURN && motion->waiting) {
++      motion->t += dt / 1000.0;
++      if (is_turn_ready (output) || motion->t >= TURN_WAIT_MS) {
++        motion->waiting = FALSE;
++        motion->t = 0;
++      }
++      more = TRUE;
++    } else if (motion->output == output && motion->waiting) {
++      motion->t += dt / 1000.0;
++      if (self.view_mapped > self.splash_mapped || motion->t >= SPLASH_WAIT_MS) {
++        motion->waiting = FALSE;
++        motion->t = 0;
++      }
++      more = TRUE;
++    } else if (motion->output == output) {
++      /* The first image shows the first step, not where it comes from */
++      motion->t += (motion->started ? dt : MIN (dt, 17000)) / 1000.0;
++      motion->started = TRUE;
++
++      if (motion->kind == MOTION_SWITCH)
++        switch_step (motion);
++
++      if (motion->kind == MOTION_BACK ? !back_step (motion) : motion->t >= motion->duration) {
++        if (motion->kind == MOTION_TURN)
++          turn_forget ();
++        self.motions = g_list_delete_link (self.motions, l);
++        motion_free (motion);
++      } else {
++        more = TRUE;
++      }
++    }
++    l = next;
++  }
++
++  if (!only_moves)
++    phoc_output_damage_whole (output);
++  return more ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
++}
++
++
++static void
++on_output_gone (gpointer unused, GObject *gone)
++{
++  if ((gpointer)self.fresh.output == gone)
++    memset (&self.fresh, 0, sizeof (self.fresh));
++  if ((gpointer)self.sw.output == gone)
++    self.sw.output = NULL;
++  if ((gpointer)self.back.output == gone)
++    self.back.output = NULL;
++  if ((gpointer)self.turn.output == gone)
++    turn_forget ();
++
++  for (GList *l = self.motions; l;) {
++    GList *next = l->next;
++    Motion *motion = l->data;
++
++    if ((gpointer)motion->output == gone) {
++      motion_free (motion);
++      self.motions = g_list_delete_link (self.motions, l);
++    }
++    l = next;
++  }
++}
++
++
++static gboolean
++output_has_motion (PhocOutput *output)
++{
++  for (GList *l = self.motions; l; l = l->next) {
++    Motion *motion = l->data;
++
++    if (motion->output == output)
++      return TRUE;
++  }
++  return FALSE;
++}
++
++
++/* Something starts to move. A service that raises the clock of the graphics chip while a finger is on the display
++ * can't know that when there's no finger. */
++static void
++nudge (void)
++{
++  static gint64 last;
++  gint64 now = g_get_monotonic_time ();
++  int fd;
++
++  if (now - last < 500 * 1000)
++    return;
++  last = now;
++
++  fd = open (NUDGE_PIPE, O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
++  if (fd < 0)
++    return;
++
++  if (write (fd, "m", 1) < 0)
++    g_debug ("Nobody listens to %s", NUDGE_PIPE);
++  close (fd);
++}
++
++
++static Motion *
++start (MotionKind kind, PhocOutput *output, gpointer target)
++{
++  static GQuark watched;
++  Motion *motion;
++
++  if (!watched)
++    watched = g_quark_from_static_string ("phoc-motion-watched");
++
++  if (!g_object_get_qdata (G_OBJECT (output), watched)) {
++    g_object_set_qdata (G_OBJECT (output), watched, GINT_TO_POINTER (TRUE));
++    g_object_weak_ref (G_OBJECT (output), on_output_gone, NULL);
++  }
++
++  if (!output_has_motion (output)) {
++    nudge ();
++    phoc_output_add_frame_callback (output, PHOC_ANIMATABLE (output), on_frame, NULL, NULL);
++  }
++
++  motion = g_new0 (Motion, 1);
++  *motion = (Motion) {
++    .kind = kind,
++    .output = output,
++    .target = target,
++    .duration = get_duration (kind),
++    .alpha = 1.0,
++  };
++  self.motions = g_list_append (self.motions, motion);
++  redraw (output);
++
++  return motion;
++}
++
++
++static Motion *
++find (gpointer target)
++{
++  for (GList *l = self.motions; l; l = l->next) {
++    Motion *motion = l->data;
++
++    if (motion->target == target)
++      return motion;
++  }
++  return NULL;
++}
++
++
++static Motion *
++find_kind (PhocOutput *output, MotionKind kind)
++{
++  for (GList *l = self.motions; l; l = l->next) {
++    Motion *motion = l->data;
++
++    if (motion->output == output && motion->kind == kind)
++      return motion;
++  }
++  return NULL;
++}
++
++
++static void
++switch_forget (void)
++{
++  Motion *motion = self.sw.output ? find_kind (self.sw.output, MOTION_SWITCH) : NULL;
++
++  if (motion) {
++    self.motions = g_list_remove (self.motions, motion);
++    motion_free (motion);
++  }
++  if (self.sw.output)
++    phoc_output_damage_whole (self.sw.output);
++
++  g_clear_pointer (&self.sw.order, g_ptr_array_unref);
++  self.sw.output = NULL;
++}
++
++
++static void
++forget (gpointer target)
++{
++  Motion *motion = find (target);
++
++  if (self.fresh.target == target)
++    self.fresh.target = NULL;
++
++  if (self.sw.order && g_ptr_array_find (self.sw.order, target, NULL))
++    switch_forget ();
++
++  if (!motion)
++    return;
++
++  self.motions = g_list_remove (self.motions, motion);
++  phoc_output_damage_whole (motion->output);
++  motion_free (motion);
++}
++
++
++static void
++capture_iterator (PhocOutput         *output,
++                  struct wlr_surface *surface,
++                  struct wlr_box     *box,
++                  float               scale,
++                  void               *data)
++{
++  GPtrArray *pieces = data;
++  struct wlr_texture *texture = wlr_surface_get_texture (surface);
++  Piece *piece;
++
++  if (!texture || !surface->buffer)
++    return;
++
++  piece = g_new0 (Piece, 1);
++  piece->buffer = wlr_buffer_lock (&surface->buffer->base);
++  piece->texture = texture;
++  piece->transform = surface->current.transform;
++  piece->box = (struct wlr_fbox) {
++    box->x * scale, box->y * scale, box->width * scale, box->height * scale
++  };
++  wlr_surface_get_buffer_source_box (surface, &piece->src);
++  g_ptr_array_add (pieces, piece);
++}
++
++
++static gboolean
++has_namespace (PhocLayerSurface *layer_surface, const char *namespace)
++{
++  return g_strcmp0 (phoc_layer_surface_get_namespace (layer_surface), namespace) == 0;
++}
++
++
++/* The volume, questions and the power menu */
++static gboolean
++is_panel (PhocLayerSurface *layer_surface)
++{
++  return has_namespace (layer_surface, "phosh system-modal") ||
++    has_namespace (layer_surface, "phosh screenshot overview");
++}
++
++
++static PhocLayerSurface *
++find_layer_surface (PhocOutput *output, const char *namespace)
++{
++  PhocLayerSurface *layer_surface;
++
++  wl_list_for_each (layer_surface, &output->layer_surfaces, link) {
++    if (layer_surface->mapped && has_namespace (layer_surface, namespace))
++      return layer_surface;
++  }
++  return NULL;
++}
++
++/* }}} */
++/* {{{ what starts a movement */
++
++/**
++ * phoc_motion_touch:
++ * @lx: Where, in layout coordinates
++ * @ly: Where, in layout coordinates
++ *
++ * Remember where the user touched last, that's where the next app comes from.
++ */
++void
++phoc_motion_touch (double lx, double ly)
++{
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
++  struct wlr_output *wlr_output = wlr_output_layout_output_at (desktop->layout, lx, ly);
++
++  self.touch.lx = lx;
++  self.touch.ly = ly;
++  self.touch.when = g_get_monotonic_time ();
++
++  /* The app is used, so from now on it's the last one */
++  if (!self.sw.output && wlr_output) {
++    int width, height;
++
++    wlr_output_effective_resolution (wlr_output, &width, &height);
++    if (ly - PHOC_OUTPUT (wlr_output->data)->ly < height - BAR_HEIGHT)
++      switch_forget ();
++  }
++
++  if (wlr_output) {
++    PhocOutput *output = PHOC_OUTPUT (wlr_output->data);
++    PhocLayerSurface *osk = find_layer_surface (output, "osk");
++
++    /* Nothing comes out of a key */
++    if (osk && ly - output->ly >= osk->geo.y)
++      self.touch.when = 0;
++  }
++}
++
++
++static gboolean
++get_origin (PhocOutput *output, struct wlr_fbox *box)
++{
++  *box = (struct wlr_fbox) { 0 };
++  if (!self.touch.when || g_get_monotonic_time () - self.touch.when > ORIGIN_VALID_US)
++    return FALSE;
++
++  *box = (struct wlr_fbox) {
++    self.touch.lx - output->lx - ORIGIN_SIZE / 2.0,
++    self.touch.ly - output->ly - ORIGIN_SIZE / 2.0,
++    ORIGIN_SIZE,
++    ORIGIN_SIZE
++  };
++  return TRUE;
++}
++
++
++static gboolean get_home_progress (PhocOutput *output, double *progress);
++static gboolean get_back_xform (PhocOutput *output, PhocView *view, PhocMotionXform *xform);
++static void back_forget (void);
++
++static void
++set_fresh (PhocOutput *output, gpointer target)
++{
++  double progress;
++
++  if (!get_home_progress (output, &progress))
++    return;
++
++  self.fresh.output = output;
++  self.fresh.target = target;
++}
++
++
++void
++phoc_motion_view_mapped (PhocView *view)
++{
++  PhocOutput *output = phoc_view_get_output (view);
++  PhocLayerSurface *splash;
++  Motion *motion;
++  struct wlr_box box;
++
++  if (!output || !phoc_motion_is_enabled ())
++    return;
++
++  self.view_mapped = g_get_monotonic_time ();
++  if (!view->parent)
++    switch_forget ();
++  phoc_view_get_box (view, &box);
++  splash = find_layer_surface (output, "phosh splash");
++  if (!view->parent)
++    set_fresh (output, view);
++  if (splash) {
++    Motion *opening = find (splash);
++
++    /* The app's splash screen is there already */
++    if (!opening)
++      return;
++
++    /* The app is ready before the splash screen is, go on together */
++    motion = start (opening->kind, output, view);
++    motion->from = opening->from;
++    motion->t = opening->t;
++    motion->started = opening->started;
++  } else if (view->parent && !phoc_view_is_maximized (view)) {
++    motion = start (MOTION_DIALOG, output, view);
++  } else {
++    struct wlr_fbox from;
++    gboolean known = get_origin (output, &from);
++
++    motion = start (known ? MOTION_OPEN : MOTION_APPEAR, output, view);
++    motion->from = from;
++  }
++
++  /* The size is only known when it's drawn, see get_view_box () */
++  motion->box = (struct wlr_fbox) { box.x, box.y, box.width, box.height };
++}
++
++
++/**
++ * phoc_motion_view_unmapped:
++ * @view: The view
++ *
++ * To be called when the view is about to vanish and still is where it was
++ */
++void
++phoc_motion_view_unmapped (PhocView *view)
++{
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
++  PhocOutput *output = phoc_view_get_output (view);
++  g_autoptr (GPtrArray) pieces = NULL;
++  PhocMotionXform xform;
++  Motion *motion;
++  struct wlr_box box;
++  gboolean moved;
++
++  forget (view);
++  phoc_view_get_box (view, &box);
++  moved = output && !view->parent && get_back_xform (output, view, &xform);
++  if (moved)
++    back_forget ();
++
++  if (!output || !phoc_motion_is_enabled () || phoc_view_is_fullscreen (view) ||
++      !phoc_desktop_view_check_visibility (desktop, view))
++    return;
++
++  pieces = g_ptr_array_new_with_free_func ((GDestroyNotify)piece_free);
++  phoc_output_view_for_each_surface (output, view, capture_iterator, pieces);
++  if (!pieces->len)
++    return;
++
++  motion = start (MOTION_CLOSE, output, NULL);
++  motion->box = (struct wlr_fbox) { box.x - output->lx, box.y - output->ly, box.width, box.height };
++  if (moved)
++    motion->begin = xform;
++  motion->pieces = g_steal_pointer (&pieces);
++  /* The home surface comes up at the same time when it was the last app */
++  motion->place = PHOC_MOTION_PLACE_TOP;
++}
++
++
++/* The app gets smaller right away when the on-screen keyboard comes up. What it showed there so far
++ * stays until the keyboard covers it */
++static void
++osk_backdrop (PhocOutput *output)
++{
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
++
++  if (self.sw.output || self.back.output)
++    return;
++
++  for (GList *l = phoc_workspace_get_views (phoc_desktop_get_active_workspace (desktop))->head; l; l = l->next) {
++    PhocView *view = PHOC_VIEW (l->data);
++    g_autoptr (GPtrArray) pieces = NULL;
++    Motion *motion;
++    struct wlr_box box;
++
++    if (phoc_view_get_output (view) != output || !phoc_view_is_mapped (view) || view->parent ||
++        !phoc_desktop_view_check_visibility (desktop, view))
++      continue;
++
++    /* It's on its way to its place itself */
++    if (find (view))
++      return;
++
++    pieces = g_ptr_array_new_with_free_func ((GDestroyNotify)piece_free);
++    phoc_output_view_for_each_surface (output, view, capture_iterator, pieces);
++    if (!pieces->len)
++      return;
++
++    phoc_view_get_box (view, &box);
++    motion = start (MOTION_OSK_BACKDROP, output, NULL);
++    motion->box = (struct wlr_fbox) { box.x - output->lx, box.y - output->ly, box.width, box.height };
++    motion->pieces = g_steal_pointer (&pieces);
++    motion->place = PHOC_MOTION_PLACE_VIEWS;
++    return;
++  }
++}
++
++
++/* The keyboard draws once below the display when it starts, there's nothing to see */
++static gboolean
++is_below_display (PhocLayerSurface *layer_surface, PhocOutput *output)
++{
++  int width, height;
++
++  wlr_output_effective_resolution (output->wlr_output, &width, &height);
++
++  return layer_surface->geo.y >= height;
++}
++
++
++void
++phoc_motion_layer_mapped (PhocLayerSurface *layer_surface)
++{
++  PhocOutput *output = phoc_layer_surface_get_output (layer_surface);
++  Motion *motion;
++
++  if (!output || !phoc_motion_is_enabled ())
++    return;
++
++  if (has_namespace (layer_surface, "phosh splash")) {
++    struct wlr_fbox from;
++    gboolean known = get_origin (output, &from);
++
++    self.splash_mapped = g_get_monotonic_time ();
++    set_fresh (output, layer_surface);
++    motion = start (known ? MOTION_OPEN : MOTION_APPEAR, output, layer_surface);
++    motion->from = from;
++  } else if (has_namespace (layer_surface, "osk")) {
++    if (is_below_display (layer_surface, output))
++      return;
++    osk_backdrop (output);
++    start (MOTION_OSK_SHOW, output, layer_surface);
++  } else if (is_panel (layer_surface)) {
++    start (MOTION_PANEL_SHOW, output, layer_surface);
++  }
++}
++
++
++void
++phoc_motion_layer_unmapped (PhocLayerSurface *layer_surface)
++{
++  PhocOutput *output = phoc_layer_surface_get_output (layer_surface);
++  g_autoptr (GPtrArray) pieces = NULL;
++  Motion *motion;
++  MotionKind kind;
++  gboolean behind = FALSE, opening = !!find (layer_surface);
++
++  forget (layer_surface);
++
++  if (output && has_namespace (layer_surface, "osk") && (motion = find_kind (output, MOTION_OSK_BACKDROP))) {
++    self.motions = g_list_remove (self.motions, motion);
++    motion_free (motion);
++  }
++
++  if (!output || !phoc_motion_is_enabled () || layer_surface->alpha < 0.05)
++    return;
++
++  if (has_namespace (layer_surface, "osk")) {
++    if (is_below_display (layer_surface, output))
++      return;
++    kind = MOTION_OSK_HIDE;
++  } else if (has_namespace (layer_surface, "phosh lockscreen")) {
++    kind = MOTION_UNLOCK;
++  } else if (has_namespace (layer_surface, "phosh lockscreen background")) {
++    kind = MOTION_UNLOCK;
++    behind = TRUE;
++  } else if (has_namespace (layer_surface, "phosh splash")) {
++    /* The app goes on alone if it's there already */
++    if (opening && self.view_mapped > self.splash_mapped)
++      return;
++    kind = MOTION_SPLASH_HIDE;
++  } else if (is_panel (layer_surface)) {
++    kind = MOTION_PANEL_HIDE;
++  } else if (has_namespace (layer_surface, "phosh notification")) {
++    /* It went up itself when nobody touched it */
++    if (layer_surface->geo.y + layer_surface->geo.height / 2 < 0)
++      return;
++    kind = MOTION_NOTE_HIDE;
++  } else {
++    return;
++  }
++
++  pieces = g_ptr_array_new_with_free_func ((GDestroyNotify)piece_free);
++  phoc_output_layer_surface_for_each_surface (output, layer_surface, capture_iterator, pieces);
++  if (!pieces->len)
++    return;
++
++  motion = start (kind, output, NULL);
++  motion->box = (struct wlr_fbox) {
++    layer_surface->geo.x, layer_surface->geo.y, layer_surface->geo.width, layer_surface->geo.height
++  };
++  motion->pieces = g_steal_pointer (&pieces);
++  motion->alpha = layer_surface->alpha;
++  if (kind == MOTION_OSK_HIDE)
++    motion->t = -OSK_HIDE_WAIT_MS;
++  /* Some apps say that they are ready before there's something to see */
++  motion->waiting = kind == MOTION_SPLASH_HIDE && self.view_mapped < self.splash_mapped;
++  motion->place = layer_surface->layer == ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY ?
++    PHOC_MOTION_PLACE_OVERLAY : PHOC_MOTION_PLACE_TOP;
++
++  /* The black behind the clock covers the display until it's gone */
++  motion->still = behind;
++  if (behind) {
++    self.motions = g_list_remove (self.motions, motion);
++    self.motions = g_list_prepend (self.motions, motion);
++  }
++}
++
++/* }}} */
++/* {{{ how things look while they move */
++
++/* Scale around the center of @box */
++static void
++xform_scale (PhocMotionXform *xform, const struct wlr_fbox *box, double scale)
++{
++  xform->scale = scale;
++  xform->tx = (box->x + box->width / 2) * (1 - scale);
++  xform->ty = (box->y + box->height / 2) * (1 - scale);
++  xform->clip = (struct wlr_fbox) {
++    box->x * scale + xform->tx, box->y * scale + xform->ty, box->width * scale, box->height * scale
++  };
++}
++
++
++/* First @before, then @xform */
++static void
++compose (PhocMotionXform *xform, const PhocMotionXform *before)
++{
++  xform->tx += before->tx * xform->scale;
++  xform->ty += before->ty * xform->scale;
++  /* The clips belong to the same box, so the outer one just gets smaller */
++  xform->clip = (struct wlr_fbox) {
++    before->clip.x * xform->scale + xform->tx - before->tx * xform->scale,
++    before->clip.y * xform->scale + xform->ty - before->ty * xform->scale,
++    before->clip.width * xform->scale,
++    before->clip.height * xform->scale
++  };
++  xform->scale *= before->scale;
++  xform->alpha *= before->alpha;
++  xform->radius = MAX (xform->radius, before->radius);
++}
++
++
++/* Such a surface has to fill the display all the time */
++static gboolean
++covers_output (PhocOutput *output, const struct wlr_fbox *box)
++{
++  int width, height;
++
++  wlr_output_effective_resolution (output->wlr_output, &width, &height);
++  return box->width >= width && box->height >= height * 0.9;
++}
++
++
++static void
++get_motion_xform (Motion *motion, const struct wlr_fbox *box, PhocMotionXform *xform)
++{
++  double t = CLAMP (motion->t / motion->duration, 0.0, 1.0);
++  double p;
++
++  *xform = (PhocMotionXform) { .scale = 1.0, .alpha = 1.0 };
++
++  switch (motion->kind) {
++  case MOTION_OPEN: {
++    /* A rounded tile with the middle of the app grows until it fills the screen */
++    double w, h, cx, cy;
++
++    p = settle (t);
++    w = lerp (motion->from.width, box->width, p);
++    h = lerp (motion->from.height, box->height, p);
++    cx = lerp (motion->from.x + motion->from.width / 2, box->x + box->width / 2, p);
++    cy = lerp (motion->from.y + motion->from.height / 2, box->y + box->height / 2, p);
++
++    xform->scale = w / box->width;
++    xform->tx = cx - (box->x + box->width / 2) * xform->scale;
++    xform->ty = cy - (box->y + box->height / 2) * xform->scale;
++    xform->clip = (struct wlr_fbox) { cx - w / 2, cy - h / 2, w, h };
++    xform->radius = lerp (ORIGIN_SIZE * 0.28, CORNER, p);
++    xform->alpha = smooth (0, 0.22, t);
++    break;
++  }
++  case MOTION_APPEAR:
++    p = decelerate (t);
++    xform_scale (xform, box, lerp (0.88, 1.0, p));
++    xform->alpha = smooth (0, 0.4, t);
++    xform->radius = CORNER;
++    break;
++  case MOTION_DIALOG:
++    p = decelerate (t);
++    xform_scale (xform, box, lerp (0.92, 1.0, p));
++    xform->alpha = smooth (0, 0.6, t);
++    /* The dialog has its own corners and shadow */
++    xform->clip = (struct wlr_fbox) { 0 };
++    break;
++  case MOTION_CLOSE:
++    p = decelerate (t);
++    xform_scale (xform, box, lerp (1.0, 0.86, p));
++    xform->alpha = 1.0 - smooth (0.05, 0.8, t);
++    xform->radius = CORNER * smooth (0, 0.1, t);
++    if (motion->begin.scale > 0) {
++      /* It was smaller already because the user went back */
++      compose (xform, &motion->begin);
++      xform->radius = CORNER;
++    }
++    break;
++  case MOTION_OSK_SHOW:
++    p = decelerate (t);
++    xform->ty = box->height * (1 - p);
++    break;
++  case MOTION_OSK_BACKDROP: {
++    PhocLayerSurface *osk = find_layer_surface (motion->output, "osk");
++
++    if (!osk || osk->geo.height <= 0) {
++      xform->alpha = 0;
++      break;
++    }
++    xform->clip = (struct wlr_fbox) { osk->geo.x, osk->geo.y, osk->geo.width, osk->geo.height };
++    break;
++  }
++  case MOTION_OSK_HIDE:
++    p = accelerate (t);
++    xform->ty = box->height * p;
++    /* It goes behind the home bar */
++    xform->clip = *box;
++    break;
++  case MOTION_PANEL_SHOW:
++    p = decelerate (t);
++    if (!covers_output (motion->output, box))
++      xform_scale (xform, box, lerp (0.9, 1.0, p));
++    xform->alpha = smooth (0, 0.7, t);
++    /* In place of what the client does, that's always one image late */
++    xform->alpha /= MAX (((PhocLayerSurface *)motion->target)->alpha, 0.001);
++    break;
++  case MOTION_PANEL_HIDE:
++    if (!covers_output (motion->output, box))
++      xform_scale (xform, box, lerp (1.0, 0.94, t));
++    xform->alpha = 1.0 - smooth (0.0, 1.0, t);
++    break;
++  case MOTION_NOTE_HIDE:
++    p = accelerate (t);
++    xform->ty = -(box->y + box->height) * p;
++    xform->alpha = 1.0 - smooth (0.3, 1.0, t);
++    break;
++  case MOTION_SPLASH_HIDE:
++    xform->alpha = motion->waiting ? 1.0 : 1.0 - smooth (0.0, 1.0, t);
++    break;
++  case MOTION_UNLOCK:
++    p = accelerate (t);
++    xform->ty = motion->still ? 0.0 : -box->height * 0.25 * p;
++    xform->alpha = 1.0 - smooth (0.1, 0.9, t);
++    break;
++  default:
++    g_return_if_reached ();
++  }
++
++  xform->alpha *= motion->alpha;
++}
++
++
++static Motion *
++find_opening (PhocOutput *output)
++{
++  return find_kind (output, MOTION_OPEN);
++}
++
++
++/* What was behind the lock screen comes a bit closer while that fades away */
++static double
++get_unlock_scale (PhocOutput *output)
++{
++  Motion *motion = find_kind (output, MOTION_UNLOCK);
++
++  if (!motion)
++    return 1.0;
++
++  return lerp (UNLOCK_SCALE, 1.0, decelerate (CLAMP (motion->t / motion->duration, 0.0, 1.0)));
++}
++
++
++static PhocDraggableLayerSurface *
++get_draggable (PhocLayerSurface *layer_surface)
++{
++  if (!layer_surface)
++    return NULL;
++
++  return phoc_desktop_get_draggable_layer_surface (phoc_server_get_desktop (phoc_server_get_default ()),
++                                                   layer_surface);
++}
++
++
++/* How far the home surface is pulled up: 0 is not at all, 1 is the whole way to the home page */
++static gboolean
++get_home_progress (PhocOutput *output, double *progress)
++{
++  PhocDraggableLayerSurface *drag_surface = get_draggable (find_layer_surface (output, "phosh home"));
++
++  if (!drag_surface || !phoc_draggable_layer_surface_is_moving (drag_surface))
++    return FALSE;
++
++  *progress = CLAMP (phoc_draggable_layer_surface_get_progress (drag_surface), 0.0, 1.0);
++  return TRUE;
++}
++
++
++static gboolean
++is_home_folding (PhocOutput *output)
++{
++  PhocDraggableLayerSurface *drag_surface = get_draggable (find_layer_surface (output, "phosh home"));
++
++  return drag_surface &&
++    phoc_draggable_layer_surface_get_state (drag_surface) == PHOC_DRAGGABLE_SURFACE_STATE_ANIMATING &&
++    !phoc_draggable_layer_surface_is_unfolding (drag_surface);
++}
++
++
++/* How far the sheet with the apps covers the home page: 0 is not at all, 1 is all of it */
++static double
++get_sheet_progress (PhocOutput *output, gboolean *moving)
++{
++  PhocDraggableLayerSurface *drag_surface = get_draggable (find_layer_surface (output, "phosh apps"));
++
++  *moving = FALSE;
++  if (!drag_surface)
++    return 0.0;
++
++  if (!phoc_draggable_layer_surface_is_moving (drag_surface))
++    return phoc_draggable_layer_surface_is_unfolded (drag_surface) ? 1.0 : 0.0;
++
++  *moving = TRUE;
++  return CLAMP (phoc_draggable_layer_surface_get_progress (drag_surface), 0.0, 1.0);
++}
++
++
++/* Something new came up while the home surface goes away. What was there before that doesn't show up again. */
++static gboolean
++has_fresh (PhocOutput *output)
++{
++  return self.fresh.output == output && self.fresh.target;
++}
++
++
++static gboolean
++is_splash_pending (PhocOutput *output)
++{
++  PhocLayerSurface *layer_surface;
++
++  wl_list_for_each (layer_surface, &output->layer_surfaces, link) {
++    if (!layer_surface->mapped && has_namespace (layer_surface, "phosh splash"))
++      return TRUE;
++  }
++  return FALSE;
++}
++
++
++/* How what's on the home surface looks while that moves. Its content doesn't come all the way from below
++ * the display, it fades in and rises a bit. */
++static gboolean
++get_home_content (PhocOutput *output, double *alpha, double *rise)
++{
++  Motion *opening;
++  double progress;
++
++  *alpha = 1.0;
++  *rise = 0.0;
++  if (!get_home_progress (output, &progress))
++    return FALSE;
++
++  opening = find_opening (output);
++  if (opening) {
++    /* Stays where it is and gives way to the app */
++    *alpha = 1.0 - smooth (0.0, 0.35, opening->t / opening->duration);
++  } else if (has_fresh (output)) {
++    *alpha = 0.0;
++  } else if (is_splash_pending (output)) {
++    /* The app is about to come up */
++    *alpha = 1.0;
++  } else {
++    *alpha = smooth (0.15, 0.7, progress);
++    *rise = output->wlr_output->height / output->wlr_output->scale * 0.18 * pow (1 - progress, 1.3);
++  }
++  return TRUE;
++}
++
++
++static gboolean
++is_layer_moving (PhocOutput *output)
++{
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
++  PhocLayerSurface *layer_surface;
++
++  wl_list_for_each (layer_surface, &output->layer_surfaces, link) {
++    PhocDraggableLayerSurface *drag_surface;
++
++    drag_surface = phoc_desktop_get_draggable_layer_surface (desktop, layer_surface);
++    if (drag_surface && phoc_draggable_layer_surface_is_moving (drag_surface))
++      return TRUE;
++  }
++  return FALSE;
++}
++
++
++/**
++ * phoc_motion_is_active:
++ * @output: The output
++ *
++ * Whether anything moves. The whole output needs to be drawn then.
++ */
++gboolean
++phoc_motion_is_active (PhocOutput *output)
++{
++  if (output_has_motion (output) || self.sw.output == output)
++    return TRUE;
++
++  if (self.back.output == output && self.back.progress > 0.0)
++    return TRUE;
++
++  return is_layer_moving (output);
++}
++
++
++/**
++ * phoc_motion_views_on_top:
++ * @output: The output
++ *
++ * Returns: Whether the views are drawn above the home surface
++ */
++gboolean
++phoc_motion_views_on_top (PhocOutput *output)
++{
++  double progress;
++
++  if (!phoc_motion_is_enabled ())
++    return FALSE;
++
++  /* Also when the user takes hold of the home surface again */
++  if (!get_home_progress (output, &progress) || !is_home_folding (output)) {
++    if (self.fresh.output == output)
++      memset (&self.fresh, 0, sizeof (self.fresh));
++  }
++
++  return get_home_progress (output, &progress);
++}
++
++
++/**
++ * phoc_motion_is_raised:
++ * @output: The output
++ * @layer_surface: The layer surface
++ *
++ * Returns: Whether the surface is drawn above all others of its layer. An app's splash screen comes up
++ *     above the home surface like the app itself.
++ */
++gboolean
++phoc_motion_is_raised (PhocOutput *output, PhocLayerSurface *layer_surface)
++{
++  double progress;
++
++  return has_namespace (layer_surface, "phosh splash") && phoc_motion_is_enabled () &&
++    get_home_progress (output, &progress);
++}
++
++
++static int
++get_switch_position (PhocView *view)
++{
++  guint position;
++
++  while (view->parent)
++    view = view->parent;
++
++  return self.sw.order && g_ptr_array_find (self.sw.order, view, &position) ? (int)position : -1;
++}
++
++
++static double
++get_switch_width (void)
++{
++  return self.sw.output->wlr_output->width / self.sw.output->wlr_output->scale + SWITCH_GAP;
++}
++
++
++static void
++get_switch_xform (PhocView *view, PhocMotionXform *xform)
++{
++  double width = get_switch_width (), position = self.sw.x / width;
++  double lift = smooth (0, 48, fabs (position - round (position)) * width);
++  int steps = get_switch_position (view) - self.sw.index;
++  PhocView *root = view;
++  struct wlr_box root_box;
++  struct wlr_fbox box;
++
++  *xform = (PhocMotionXform) { .scale = 1.0 };
++  if (get_switch_position (view) < 0 || ABS (steps) > 1)
++    return;
++
++  while (root->parent)
++    root = root->parent;
++  phoc_view_get_box (root, &root_box);
++  box = (struct wlr_fbox) {
++    root_box.x - self.sw.output->lx, root_box.y - self.sw.output->ly, root_box.width, root_box.height
++  };
++
++  /* Older ones are on the left */
++  xform_scale (xform, &box, lerp (1.0, SWITCH_SCALE, lift));
++  xform->tx += self.sw.x - steps * width;
++  xform->clip.x += self.sw.x - steps * width;
++  xform->radius = CORNER * smooth (0, 0.2, lift);
++  xform->alpha = 1.0;
++  /* A dialog has its own corners and shadow */
++  if (root != view)
++    xform->clip = (struct wlr_fbox) { 0 };
++}
++
++
++/**
++ * phoc_motion_switch_shows:
++ * @view: The view
++ *
++ * Returns: Whether the view needs to be drawn while the user moves from one app to the next one
++ */
++gboolean
++phoc_motion_switch_shows (PhocView *view)
++{
++  int position;
++
++  if (!self.sw.output)
++    return FALSE;
++
++  position = get_switch_position (view);
++  return position >= 0 && ABS (position - self.sw.index) <= 1;
++}
++
++
++static GPtrArray *
++get_switch_order (PhocOutput *output)
++{
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
++  GPtrArray *order = g_ptr_array_new ();
++
++  for (GList *l = phoc_workspace_get_views (phoc_desktop_get_active_workspace (desktop))->head; l; l = l->next) {
++    PhocView *view = PHOC_VIEW (l->data);
++
++    if (!view->parent && phoc_view_is_mapped (view) && phoc_view_get_output (view) == output)
++      g_ptr_array_add (order, view);
++  }
++  return order;
++}
++
++
++/**
++ * phoc_motion_switch_begin:
++ * @output: The output
++ * @x: How far the finger moved to the right
++ *
++ * The user swipes along the home bar. While they do that several times in a row they
++ * go through the apps in the order they were used. It only changes once an app is touched.
++ *
++ * Returns: `FALSE` if there's nothing that could move
++ */
++gboolean
++phoc_motion_switch_begin (PhocOutput *output, double x)
++{
++  gint64 now = g_get_monotonic_time ();
++  Motion *motion;
++
++  if (!phoc_motion_is_enabled () || (self.sw.output && self.sw.output != output))
++    return FALSE;
++
++  self.sw.base = 0;
++  if (self.sw.output) {
++    /* Take hold of it while it still moves */
++    self.sw.base = self.sw.x - self.sw.to;
++    self.sw.index = self.sw.target;
++    motion = find_kind (output, MOTION_SWITCH);
++    if (motion) {
++      self.motions = g_list_remove (self.motions, motion);
++      motion_free (motion);
++    }
++  } else if (!self.sw.order || now - self.sw.ended > SWITCH_KEEP_US) {
++    g_clear_pointer (&self.sw.order, g_ptr_array_unref);
++    self.sw.order = get_switch_order (output);
++    self.sw.index = 0;
++  }
++
++  if (!self.sw.order->len) {
++    self.sw.output = NULL;
++    return FALSE;
++  }
++
++  self.sw.output = output;
++  self.sw.start = x;
++  self.sw.x = self.sw.finger = self.sw.base;
++  self.sw.velocity = 0;
++  self.sw.when = now;
++  phoc_output_damage_whole (output);
++
++  return TRUE;
++}
++
++
++/**
++ * phoc_motion_switch_update:
++ * @x: How far the finger moved to the right
++ */
++void
++phoc_motion_switch_update (double x)
++{
++  gint64 now = g_get_monotonic_time ();
++  double before = self.sw.finger, dt = (now - self.sw.when) / 1000.0;
++
++  if (!self.sw.output)
++    return;
++
++  phoc_motion_switch_show (x);
++  if (dt > 0.5) {
++    double weight = 1 - exp (-dt / 25);
++
++    self.sw.velocity = lerp (self.sw.velocity, CLAMP ((self.sw.x - before) / dt, -6, 6), weight);
++    self.sw.when = now;
++    self.sw.finger = self.sw.x;
++  }
++}
++
++
++/**
++ * phoc_motion_switch_show:
++ * @x: How far to the right the finger is when the next image is shown
++ */
++void
++phoc_motion_switch_show (double x)
++{
++  if (!self.sw.output)
++    return;
++
++  self.sw.x = self.sw.base + x - self.sw.start;
++  /* There's nothing on that side */
++  if ((self.sw.x > 0 && self.sw.index + 1 >= (int)self.sw.order->len) || (self.sw.x < 0 && self.sw.index == 0))
++    self.sw.x = copysign (60 * (1 - exp (-fabs (self.sw.x) / 200)), self.sw.x);
++
++  phoc_output_damage_whole (self.sw.output);
++}
++
++
++/**
++ * phoc_motion_switch_end:
++ *
++ * The finger is gone, the app that's closer comes in.
++ *
++ * Returns:(transfer none)(nullable): The app the user went to
++ */
++PhocView *
++phoc_motion_switch_end (void)
++{
++  double width;
++  int step = 0;
++
++  if (!self.sw.output)
++    return NULL;
++
++  /* The finger rested before it was lifted */
++  if (g_get_monotonic_time () - self.sw.when > 60 * 1000)
++    self.sw.velocity = 0;
++
++  width = get_switch_width ();
++  if (fabs (self.sw.velocity) > 0.35)
++    step = self.sw.velocity * self.sw.x > 0 ? (self.sw.x > 0 ? 1 : -1) : 0;
++  else if (fabs (self.sw.x) > width * 0.4)
++    step = self.sw.x > 0 ? 1 : -1;
++
++  if (self.sw.index + step < 0 || self.sw.index + step >= (int)self.sw.order->len)
++    step = 0;
++
++  self.sw.target = self.sw.index + step;
++  self.sw.from = self.sw.x;
++  self.sw.to = step * width;
++  start (MOTION_SWITCH, self.sw.output, NULL);
++
++  return step ? g_ptr_array_index (self.sw.order, self.sw.target) : NULL;
++}
++
++
++/* The app follows the finger, a bit smaller and with round corners. */
++static gboolean
++get_back_xform (PhocOutput *output, PhocView *view, PhocMotionXform *xform)
++{
++  double p = self.back.progress, x, y;
++  PhocView *root = view;
++  struct wlr_box root_box;
++  struct wlr_fbox box;
++
++  if (!output || self.back.output != output || p <= 0.0)
++    return FALSE;
++
++  while (root->parent)
++    root = root->parent;
++  phoc_view_get_box (root, &root_box);
++  box = (struct wlr_fbox) { root_box.x - output->lx, root_box.y - output->ly, root_box.width, root_box.height };
++
++  *xform = (PhocMotionXform) { .alpha = 1.0 };
++  xform_scale (xform, &box, lerp (1.0, BACK_SCALE, p));
++  x = (self.back.left ? 1 : -1) * BACK_SHIFT * p;
++  /* Up and down as far as there's space */
++  y = box.height * (1 - xform->scale) / 2 * 0.7 * tanh (self.back.dy / 200);
++  xform->tx += x;
++  xform->clip.x += x;
++  xform->ty += y;
++  xform->clip.y += y;
++  xform->radius = CORNER * smooth (0, 0.12, p);
++  /* A dialog has its own corners and shadow */
++  if (root != view)
++    xform->clip = (struct wlr_fbox) { 0 };
++
++  return TRUE;
++}
++
++
++static void
++back_forget (void)
++{
++  Motion *motion = self.back.output ? find_kind (self.back.output, MOTION_BACK) : NULL;
++
++  if (motion) {
++    self.motions = g_list_remove (self.motions, motion);
++    motion_free (motion);
++  }
++  if (self.back.output)
++    phoc_output_damage_whole (self.back.output);
++
++  self.back.output = NULL;
++  self.back.held = FALSE;
++  self.back.progress = 0;
++}
++
++
++/**
++ * phoc_motion_back_begin:
++ * @output: The output
++ * @left: Whether the finger comes from the left side
++ *
++ * The user put a finger on the edge of the display to go back.
++ *
++ * Returns: `FALSE` if there's no app that could move
++ */
++gboolean
++phoc_motion_back_begin (PhocOutput *output, gboolean left)
++{
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
++  PhocDraggableLayerSurface *home;
++  gboolean found = FALSE;
++
++  if (!output || !phoc_motion_is_enabled () || self.sw.output || output->fullscreen_view)
++    return FALSE;
++
++  /* On the home page there's nothing that goes away and an on-screen keyboard goes away first */
++  home = get_draggable (find_layer_surface (output, "phosh home"));
++  if (home && (phoc_draggable_layer_surface_is_moving (home) || phoc_draggable_layer_surface_is_unfolded (home)))
++    return FALSE;
++  if (find_layer_surface (output, "osk"))
++    return FALSE;
++
++  for (GList *l = phoc_workspace_get_views (phoc_desktop_get_active_workspace (desktop))->head; l; l = l->next) {
++    PhocView *view = PHOC_VIEW (l->data);
++
++    if (phoc_view_get_output (view) == output && phoc_desktop_view_check_visibility (desktop, view))
++      found = TRUE;
++  }
++  if (!found)
++    return FALSE;
++
++  back_forget ();
++  self.back.output = output;
++  self.back.left = left;
++  self.back.held = TRUE;
++  self.back.dy = 0;
++
++  return TRUE;
++}
++
++
++/**
++ * phoc_motion_back_update:
++ * @x: How far the finger moved to the right
++ * @y: How far the finger moved down
++ */
++void
++phoc_motion_back_update (double x, double y)
++{
++  double travel = self.back.left ? x : -x;
++
++  if (!self.back.output || !self.back.held)
++    return;
++
++  /* It gets harder the further it goes */
++  self.back.progress = 1 - exp (-MAX (travel - 4, 0) / BACK_TRAVEL);
++  self.back.dy = y;
++  redraw (self.back.output);
++}
++
++
++/**
++ * phoc_motion_back_end:
++ *
++ * The finger is gone. No matter whether the app goes back it returns to its place meanwhile. If it goes away
++ * then it does so from where it is.
++ */
++void
++phoc_motion_back_end (void)
++{
++  if (!self.back.output || !self.back.held)
++    return;
++
++  self.back.held = FALSE;
++  self.back.from = self.back.progress;
++  self.back.from_dy = self.back.dy;
++  start (MOTION_BACK, self.back.output, NULL);
++}
++
++
++/**
++ * phoc_motion_only_moves:
++ * @output: The output
++ *
++ * While the user swipes in from the side an app moves but it doesn't change. Whoever asks
++ * for what changed on the display (the screencopy protocol) wants to know whether the app did something. The program
++ * for the back gesture does.
++ *
++ * Returns: `TRUE` if everything needs to be drawn again only because an app moves with the finger
++ */
++gboolean
++phoc_motion_only_moves (PhocOutput *output)
++{
++  if (self.back.output != output)
++    return FALSE;
++
++  for (GList *l = self.motions; l; l = l->next) {
++    Motion *motion = l->data;
++
++    if (motion->output == output && motion->kind != MOTION_BACK)
++      return FALSE;
++  }
++  return !is_layer_moving (output) && self.sw.output != output;
++}
++
++
++/**
++ * phoc_motion_output_on:
++ * @output: The output
++ *
++ * The display was off. What's on it doesn't pop up but comes out of the dark.
++ */
++void
++phoc_motion_output_on (PhocOutput *output)
++{
++  Motion *motion;
++
++  if (!phoc_motion_is_enabled ())
++    return;
++
++  motion = find_kind (output, MOTION_WAKE);
++  if (motion) {
++    motion->t = 0;
++    motion->started = FALSE;
++  } else {
++    start (MOTION_WAKE, output, NULL);
++  }
++}
++
++
++/* How layout pixels (times the scale) get to the output's buffer: x' = m[0] x + m[1] y + m[4], y' = m[2] x + m[3] y + m[5] */
++static void
++get_output_matrix (struct wlr_output *wlr_output, enum wl_output_transform transform, double m[6])
++{
++  enum wl_output_transform invert = wlr_output_transform_invert (transform);
++  gboolean turned = transform & WL_OUTPUT_TRANSFORM_90;
++  double width = turned ? wlr_output->height : wlr_output->width;
++  double height = turned ? wlr_output->width : wlr_output->height;
++  struct wlr_fbox zero = { 0, 0, 0, 0 }, x = { 1, 0, 0, 0 }, y = { 0, 1, 0, 0 };
++
++  wlr_fbox_transform (&zero, &zero, invert, width, height);
++  wlr_fbox_transform (&x, &x, invert, width, height);
++  wlr_fbox_transform (&y, &y, invert, width, height);
++
++  m[0] = x.x - zero.x;
++  m[1] = y.x - zero.x;
++  m[2] = x.y - zero.y;
++  m[3] = y.y - zero.y;
++  m[4] = zero.x;
++  m[5] = zero.y;
++}
++
++
++/**
++ * phoc_motion_turn_begin:
++ * @output: The output
++ * @buffer:(nullable): What is on the display
++ * @from: The transform that `buffer` was drawn with
++ *
++ * The output got another transform. The old image stays until everything has its new shape, then both turn around the
++ * middle of the display.
++ *
++ * Returns: `FALSE` if there's no movement
++ */
++gboolean
++phoc_motion_turn_begin (PhocOutput *output, struct wlr_buffer *buffer, enum wl_output_transform from)
++{
++  struct wlr_output *wlr_output = output->wlr_output;
++  enum wl_output_transform to = wlr_output->transform;
++  double old[6], new[6];
++  Motion *motion;
++
++  if (!phoc_motion_is_enabled () || !wlr_output->enabled || !buffer || from == to)
++    return FALSE;
++
++  if ((from | to) & WL_OUTPUT_TRANSFORM_FLIPPED)
++    return FALSE;
++
++  /* Nobody has seen the old image yet */
++  if (find_kind (output, MOTION_WAKE))
++    return FALSE;
++
++  if (buffer->width != wlr_output->width || buffer->height != wlr_output->height)
++    return FALSE;
++
++  motion = self.turn.output ? find_kind (self.turn.output, MOTION_TURN) : NULL;
++  if (motion) {
++    self.motions = g_list_remove (self.motions, motion);
++    motion_free (motion);
++  }
++  turn_forget ();
++
++  /* Where "up" was and where it is now */
++  get_output_matrix (wlr_output, from, old);
++  get_output_matrix (wlr_output, to, new);
++  self.turn.angle = remainder (atan2 (new[2], new[0]) - atan2 (old[2], old[0]), 2 * G_PI);
++  self.turn.output = output;
++  self.turn.buffer = wlr_buffer_lock (buffer);
++  self.turn.arranged = FALSE;
++
++  motion = start (MOTION_TURN, output, NULL);
++  motion->waiting = TRUE;
++  return TRUE;
++}
++
++
++/**
++ * phoc_motion_turn_arranged:
++ * @output: The output
++ *
++ * The shell has drawn itself for the output's new shape
++ */
++void
++phoc_motion_turn_arranged (PhocOutput *output)
++{
++  if (self.turn.output == output)
++    self.turn.arranged = TRUE;
++}
++
++
++/**
++ * phoc_motion_is_turning:
++ * @output: The output
++ *
++ * Returns: `TRUE` if what's drawn needs to go through [func@phoc_motion_render_turn]
++ */
++gboolean
++phoc_motion_is_turning (PhocOutput *output)
++{
++  return self.turn.output == output && find_kind (output, MOTION_TURN);
++}
++
++
++/**
++ * phoc_motion_get_view_xform:
++ * @output: The output that is drawn
++ * @view: The view
++ * @xform:(out): How to draw it
++ *
++ * Returns: `FALSE` if the view doesn't move
++ */
++gboolean
++phoc_motion_get_view_xform (PhocOutput *output, PhocView *view, PhocMotionXform *xform)
++{
++  Motion *motion = find (view);
++  PhocMotionXform back;
++  struct wlr_box view_box;
++  struct wlr_fbox box;
++  double progress;
++  gboolean moved;
++
++  phoc_view_get_box (view, &view_box);
++  box = (struct wlr_fbox) {
++    view_box.x - output->lx, view_box.y - output->ly, view_box.width, view_box.height
++  };
++
++  if (motion && motion->output == output) {
++    get_motion_xform (motion, &box, xform);
++    return TRUE;
++  }
++
++  if (self.sw.output == output) {
++    get_switch_xform (view, xform);
++    return TRUE;
++  }
++
++  moved = get_back_xform (output, view, &back);
++
++  if (phoc_motion_is_enabled () && get_home_progress (output, &progress)) {
++    double q = 1.0 - pow (1.0 - progress, 1.5);
++
++    /* Gets smaller below the finger that pulls up the home surface and is gone when that is there. When something
++     * new comes what was there before stays away. */
++    *xform = (PhocMotionXform) { .scale = 1.0, .alpha = 1.0 - smooth (0.5, 0.92, progress) };
++    if (has_fresh (output)) {
++      if (self.fresh.target == view || (view->parent && self.fresh.target == view->parent))
++        return FALSE;
++      xform->alpha = 0.0;
++    } else if (find_opening (output) || is_splash_pending (output)) {
++      xform->alpha = 0.0;
++    }
++    xform->scale = 1.0 - 0.42 * q;
++    xform->tx = output->usable_area.width / 2.0 * (1 - xform->scale);
++    xform->ty = output->usable_area.height * 0.42 * (1 - xform->scale);
++    xform->clip = (struct wlr_fbox) {
++      box.x * xform->scale + xform->tx, box.y * xform->scale + xform->ty,
++      box.width * xform->scale, box.height * xform->scale
++    };
++    xform->radius = CORNER * smooth (0, 0.06, progress);
++    if (moved)
++      compose (xform, &back);
++    return TRUE;
++  }
++
++  if (moved) {
++    *xform = back;
++    return TRUE;
++  }
++
++  progress = get_unlock_scale (output);
++  if (progress < 1.0) {
++    *xform = (PhocMotionXform) { .alpha = 1.0 };
++    xform_scale (xform, &box, progress);
++    return TRUE;
++  }
++
++  return FALSE;
++}
++
++
++static int
++get_home_xforms (PhocOutput *output, const struct wlr_fbox *box, double offset, PhocMotionXform xforms[2])
++{
++  double height = output->wlr_output->height / output->wlr_output->scale;
++  double alpha, rise, sheet, progress = 1.0;
++  gboolean moving, sheet_moving;
++  double shift;
++
++  moving = get_home_content (output, &alpha, &rise);
++  sheet = get_sheet_progress (output, &sheet_moving);
++  if (!moving && !sheet_moving && sheet < 0.5) {
++    double scale = get_unlock_scale (output);
++
++    if (scale >= 1.0 || !phoc_draggable_layer_surface_is_unfolded (get_draggable (find_layer_surface (output, "phosh home"))))
++      return 0;
++
++    xforms[0] = (PhocMotionXform) { .alpha = 1.0 };
++    xform_scale (&xforms[0], box, scale);
++    return 1;
++  }
++
++  /* Gives way to the sheet */
++  alpha *= 1.0 - smooth (0.0, 0.25, sheet);
++  rise -= height * 0.07 * sheet;
++
++  shift = moving ? output->usable_area.y + rise - box->y : rise;
++  xforms[0] = (PhocMotionXform) {
++    .scale = 1.0,
++    .ty = shift,
++    .alpha = alpha,
++    .clip = { 0, box->y + shift + BAR_HEIGHT, box->width, box->height - BAR_HEIGHT },
++  };
++  if (!moving)
++    return 1;
++
++  /* The bar stays below the finger and vanishes at once */
++  get_home_progress (output, &progress);
++  xforms[1] = (PhocMotionXform) {
++    .scale = 1.0,
++    .ty = offset,
++    .alpha = 1.0 - smooth (0.02, 0.15, progress),
++    .clip = { 0, box->y + offset, box->width, BAR_HEIGHT },
++  };
++  return 2;
++}
++
++
++static int
++get_sheet_xforms (PhocOutput *output, const struct wlr_fbox *box, PhocMotionXform xforms[2])
++{
++  double height = output->wlr_output->height / output->wlr_output->scale;
++  double alpha, rise, sheet;
++  gboolean moving, sheet_moving;
++
++  moving = get_home_content (output, &alpha, &rise);
++  sheet = get_sheet_progress (output, &sheet_moving);
++  if (!moving && !sheet_moving && sheet > 0.5)
++    return 0;
++
++  /* The apps come in from below, faster than the finger so that a short swipe is enough */
++  alpha *= smooth (0.12, 0.5, sheet);
++  rise += height * 0.4 * pow (1 - sheet, 1.5);
++
++  xforms[0] = (PhocMotionXform) {
++    .scale = 1.0,
++    .ty = output->usable_area.y + rise - box->y,
++    .alpha = alpha,
++  };
++  return 1;
++}
++
++
++/**
++ * phoc_motion_get_layer_xforms:
++ * @output: The output that is drawn
++ * @layer_surface: The layer surface
++ * @xforms:(out): How to draw it
++ *
++ * Returns: How many times the surface needs to be drawn, 0 if it doesn't move
++ */
++int
++phoc_motion_get_layer_xforms (PhocOutput       *output,
++                              PhocLayerSurface *layer_surface,
++                              PhocMotionXform   xforms[2])
++{
++  PhocDraggableLayerSurface *drag_surface;
++  Motion *motion = find (layer_surface);
++  struct wlr_fbox box = {
++    layer_surface->geo.x, layer_surface->geo.y, layer_surface->geo.width, layer_surface->geo.height
++  };
++  double progress;
++
++  if (motion && motion->output == output) {
++    get_motion_xform (motion, &box, &xforms[0]);
++    return 1;
++  }
++
++  if (!phoc_motion_is_enabled ()) {
++    gboolean moving;
++
++    if (!has_namespace (layer_surface, "phosh home") || get_sheet_progress (output, &moving) < 1.0)
++      return 0;
++
++    /* Nothing of the home page shines through the sheet */
++    xforms[0] = (PhocMotionXform) { .scale = 1.0 };
++    return 1;
++  }
++
++  /* The wallpaper behind the home surface */
++  if (layer_surface->layer == ZWLR_LAYER_SHELL_V1_LAYER_TOP &&
++      has_namespace (layer_surface, "phosh background") &&
++      get_home_progress (output, &progress)) {
++    /* The app is on top of it, no need to blend. Only the last bit so that nothing jumps. */
++    gboolean covered = has_fresh (output) || find_opening (output) || is_splash_pending (output);
++    double alpha = covered ? 1.0 : smooth (0.0, 0.05, progress);
++
++    /* Replaces the client's alpha which is always one image late */
++    xforms[0] = (PhocMotionXform) {
++      .scale = 1.0,
++      .alpha = alpha / MAX (layer_surface->alpha, 0.001),
++    };
++    return 1;
++  }
++
++  drag_surface = get_draggable (layer_surface);
++  if (!drag_surface)
++    return 0;
++
++  if (phoc_layer_surface_is_sheet (layer_surface))
++    return get_sheet_xforms (output, &box, xforms);
++
++  if (has_namespace (layer_surface, "phosh home")) {
++    return get_home_xforms (output,
++                            &box,
++                            phoc_draggable_layer_surface_is_moving (drag_surface) ?
++                            phoc_draggable_layer_surface_get_offset (drag_surface) : 0.0,
++                            xforms);
++  }
++
++  if (!phoc_draggable_layer_surface_is_moving (drag_surface))
++    return 0;
++
++  /* The layout only knows whole layout pixels, the display is finer */
++  xforms[0] = (PhocMotionXform) {
++    .scale = 1.0,
++    .ty = phoc_draggable_layer_surface_get_offset (drag_surface),
++    .alpha = 1.0,
++  };
++  return 1;
++}
++
++/* }}} */
++/* {{{ drawing */
++
++static const char vertex_source[] =
++  "attribute vec2 pos;\n"
++  "uniform vec4 rect;\n"
++  "uniform vec4 tex;\n"
++  "uniform vec2 size;\n"
++  "uniform vec4 turn;\n"
++  "uniform vec2 shift;\n"
++  "varying vec2 v_pos;\n"
++  "varying vec2 v_tex;\n"
++  "void main () {\n"
++  "  v_pos = rect.xy + pos * rect.zw;\n"
++  "  v_tex = tex.xy + pos * tex.zw;\n"
++  "  vec2 p = vec2 (dot (turn.xy, v_pos), dot (turn.zw, v_pos)) + shift;\n"
++  "  gl_Position = vec4 (p / size * 2.0 - 1.0, 0.0, 1.0);\n"
++  "}\n";
++
++static const char fragment_source[] =
++  "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
++  "precision highp float;\n"
++  "#else\n"
++  "precision mediump float;\n"
++  "#endif\n"
++  "varying vec2 v_pos;\n"
++  "varying vec2 v_tex;\n"
++  "uniform SAMPLER sampler;\n"
++  "uniform vec4 clip;\n"
++  "uniform float radius;\n"
++  "uniform float alpha;\n"
++  "uniform float opaque;\n"
++  "void main () {\n"
++  "  vec4 color = texture2D (sampler, v_tex);\n"
++  "  vec2 half_size = clip.zw * 0.5;\n"
++  "  vec2 q = abs (v_pos - clip.xy - half_size) - half_size + radius;\n"
++  "  float d = length (max (q, 0.0)) + min (max (q.x, q.y), 0.0) - radius;\n"
++  "  color.a = max (color.a, opaque);\n"
++  "  gl_FragColor = color * (alpha * clamp (0.5 - d, 0.0, 1.0));\n"
++  "}\n";
++
++
++static GLuint
++compile (GLenum type, const char *prefix, const char *source)
++{
++  const char *sources[] = { prefix, source };
++  GLuint shader = glCreateShader (type);
++  GLint ok = GL_FALSE;
++
++  glShaderSource (shader, G_N_ELEMENTS (sources), sources, NULL);
++  glCompileShader (shader);
++  glGetShaderiv (shader, GL_COMPILE_STATUS, &ok);
++  if (!ok) {
++    char log[512] = "";
++
++    glGetShaderInfoLog (shader, sizeof (log), NULL, log);
++    g_warning ("Failed to compile shader: %s", log);
++    glDeleteShader (shader);
++    return 0;
++  }
++
++  return shader;
++}
++
++
++static gboolean
++ensure_program (struct wlr_renderer *renderer, int i)
++{
++  static const char *const prefixes[] = {
++    "#define SAMPLER sampler2D\n",
++    "#extension GL_OES_EGL_image_external : require\n#define SAMPLER samplerExternalOES\n",
++  };
++  GLuint vertex, fragment, program;
++  GLint ok = GL_FALSE;
++
++  /* The context is new after a reset of the graphics chip */
++  if (self.gl.renderer != renderer) {
++    memset (&self.gl, 0, sizeof (self.gl));
++    self.gl.renderer = renderer;
++  }
++
++  if (self.gl.program[i])
++    return TRUE;
++  if (self.gl.failed)
++    return FALSE;
++
++  vertex = compile (GL_VERTEX_SHADER, "", vertex_source);
++  fragment = compile (GL_FRAGMENT_SHADER, prefixes[i], fragment_source);
++  if (vertex && fragment) {
++    program = glCreateProgram ();
++    glAttachShader (program, vertex);
++    glAttachShader (program, fragment);
++    glBindAttribLocation (program, 0, "pos");
++    glLinkProgram (program);
++    glGetProgramiv (program, GL_LINK_STATUS, &ok);
++    if (ok) {
++      self.gl.program[i] = program;
++      self.gl.rect[i] = glGetUniformLocation (program, "rect");
++      self.gl.tex[i] = glGetUniformLocation (program, "tex");
++      self.gl.size[i] = glGetUniformLocation (program, "size");
++      self.gl.clip[i] = glGetUniformLocation (program, "clip");
++      self.gl.radius[i] = glGetUniformLocation (program, "radius");
++      self.gl.alpha[i] = glGetUniformLocation (program, "alpha");
++      self.gl.opaque[i] = glGetUniformLocation (program, "opaque");
++      self.gl.sampler[i] = glGetUniformLocation (program, "sampler");
++      self.gl.turn[i] = glGetUniformLocation (program, "turn");
++      self.gl.shift[i] = glGetUniformLocation (program, "shift");
++    } else {
++      glDeleteProgram (program);
++    }
++  }
++  if (vertex)
++    glDeleteShader (vertex);
++  if (fragment)
++    glDeleteShader (fragment);
++
++  if (!self.gl.program[i]) {
++    g_warning ("Moving surfaces have no rounded corners");
++    self.gl.failed = TRUE;
++  }
++
++  return !!self.gl.program[i];
++}
++
++
++/* One rectangle, m is how it gets to the buffer that is drawn to */
++static gboolean
++draw_quad (struct wlr_renderer   *renderer,
++           struct wlr_texture    *texture,
++           const struct wlr_fbox *src,
++           const struct wlr_fbox *rect,
++           const struct wlr_fbox *clip,
++           double                 radius,
++           double                 alpha,
++           const double           m[6],
++           int                    width,
++           int                    height)
++{
++  static const GLfloat corners[] = { 0, 0, 1, 0, 0, 1, 1, 1 };
++  struct wlr_gles2_texture_attribs attribs;
++  int i;
++
++  wlr_gles2_texture_get_attribs (texture, &attribs);
++  i = attribs.target == GL_TEXTURE_EXTERNAL_OES ? 1 : 0;
++  if (!ensure_program (renderer, i))
++    return FALSE;
++
++  if (alpha < 1.0 || attribs.has_alpha || radius >= 0.5) {
++    glEnable (GL_BLEND);
++    glBlendFunc (GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
++  } else {
++    glDisable (GL_BLEND);
++  }
++  glDisable (GL_SCISSOR_TEST);
++
++  glActiveTexture (GL_TEXTURE0);
++  glBindTexture (attribs.target, attribs.tex);
++  glTexParameteri (attribs.target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++  glTexParameteri (attribs.target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++  glTexParameteri (attribs.target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++  glTexParameteri (attribs.target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++
++  glUseProgram (self.gl.program[i]);
++  glUniform1i (self.gl.sampler[i], 0);
++  glUniform2f (self.gl.size[i], width, height);
++  glUniform4f (self.gl.turn[i], m[0], m[1], m[2], m[3]);
++  glUniform2f (self.gl.shift[i], m[4], m[5]);
++  glUniform4f (self.gl.rect[i], rect->x, rect->y, rect->width, rect->height);
++  glUniform4f (self.gl.tex[i],
++               src->x / texture->width, src->y / texture->height,
++               src->width / texture->width, src->height / texture->height);
++  glUniform4f (self.gl.clip[i], clip->x, clip->y, clip->width, clip->height);
++  glUniform1f (self.gl.radius[i], MIN (radius, MIN (clip->width, clip->height) / 2));
++  glUniform1f (self.gl.alpha[i], alpha);
++  glUniform1f (self.gl.opaque[i], attribs.has_alpha ? 0.0 : 1.0);
++
++  glBindBuffer (GL_ARRAY_BUFFER, 0);
++  glVertexAttribPointer (0, 2, GL_FLOAT, GL_FALSE, 0, corners);
++  glEnableVertexAttribArray (0);
++  glDrawArrays (GL_TRIANGLE_STRIP, 0, 4);
++  glDisableVertexAttribArray (0);
++  glBindTexture (attribs.target, 0);
++
++  return TRUE;
++}
++
++
++/* Without rounded corners and only with whole pixels, for flipped surfaces and other renderers */
++static void
++render_plain (PhocRenderContext        *ctx,
++              struct wlr_texture       *texture,
++              const struct wlr_fbox    *src,
++              const struct wlr_fbox    *rect,
++              const struct wlr_fbox    *clip,
++              enum wl_output_transform  transform,
++              float                     alpha)
++{
++  struct wlr_box dst = { round (rect->x), round (rect->y), round (rect->width), round (rect->height) };
++  struct wlr_box visible = { floor (clip->x), floor (clip->y), ceil (clip->width), ceil (clip->height) };
++  pixman_region32_t region;
++
++  phoc_output_transform_box (ctx->output, &dst);
++  phoc_output_transform_box (ctx->output, &visible);
++
++  pixman_region32_init (&region);
++  pixman_region32_intersect_rect (&region, ctx->damage,
++                                  visible.x, visible.y, visible.width, visible.height);
++
++  wlr_render_pass_add_texture (ctx->render_pass, &(struct wlr_render_texture_options) {
++      .texture = texture,
++      .src_box = *src,
++      .dst_box = dst,
++      .transform = wlr_output_transform_compose (wlr_output_transform_invert (transform),
++                                                 ctx->output->wlr_output->transform),
++      .alpha = &alpha,
++      .clip = &region,
++      .filter_mode = WLR_SCALE_FILTER_BILINEAR,
++    });
++  pixman_region32_fini (&region);
++}
++
++
++/**
++ * phoc_motion_render_texture:
++ * @ctx: The render context
++ * @texture: The texture
++ * @src: The part of the texture
++ * @box: Where it normally is on the output in layout pixels
++ * @transform: The surface's transform
++ * @alpha: The surface's alpha
++ * @xform: How it moves
++ *
++ * Draw one surface of something that moves
++ */
++gboolean
++phoc_motion_render_texture (PhocRenderContext       *ctx,
++                            struct wlr_texture      *texture,
++                            const struct wlr_fbox   *src,
++                            const struct wlr_fbox   *box,
++                            enum wl_output_transform transform,
++                            double                   alpha,
++                            const PhocMotionXform   *xform)
++{
++  struct wlr_output *wlr_output = ctx->output->wlr_output;
++  struct wlr_renderer *renderer = wlr_output->renderer;
++  double output_scale = wlr_output->scale;
++  struct wlr_fbox rect, clip;
++  double radius = xform->radius * output_scale;
++  double m[6];
++
++  alpha *= xform->alpha;
++  if (alpha < 0.002)
++    return TRUE;
++  alpha = MIN (alpha, 1.0);
++
++  rect = (struct wlr_fbox) {
++    (box->x * xform->scale + xform->tx) * output_scale,
++    (box->y * xform->scale + xform->ty) * output_scale,
++    box->width * xform->scale * output_scale,
++    box->height * xform->scale * output_scale,
++  };
++  /* Keep text sharp when something only moves */
++  if (G_APPROX_VALUE (xform->scale, 1.0, 1e-6)) {
++    rect.x = round (rect.x);
++    rect.y = round (rect.y);
++  }
++
++  clip = xform->clip;
++  if (wlr_fbox_empty (&clip)) {
++    clip = rect;
++  } else {
++    clip = (struct wlr_fbox) {
++      clip.x * output_scale, clip.y * output_scale, clip.width * output_scale, clip.height * output_scale
++    };
++    if (radius < 0.5) {
++      clip.x = round (clip.x);
++      clip.y = round (clip.y);
++    }
++  }
++
++  if (!wlr_texture_is_gles2 (texture) || transform != WL_OUTPUT_TRANSFORM_NORMAL) {
++    render_plain (ctx, texture, src, &rect, &clip, transform, alpha);
++    return TRUE;
++  }
++
++  get_output_matrix (wlr_output, wlr_output->transform, m);
++  if (!draw_quad (renderer, texture, src, &rect, &clip, radius, alpha, m, wlr_output->width, wlr_output->height))
++    render_plain (ctx, texture, src, &rect, &clip, transform, alpha);
++
++  return TRUE;
++}
++
++
++static void
++render_black (PhocRenderContext *ctx, double alpha)
++{
++  struct wlr_output *wlr_output = ctx->output->wlr_output;
++
++  if (alpha < 0.002)
++    return;
++
++  wlr_render_pass_add_rect (ctx->render_pass, &(struct wlr_render_rect_options) {
++      .box = { .width = wlr_output->width, .height = wlr_output->height },
++      .color = { .a = alpha },
++      .clip = ctx->damage,
++    });
++}
++
++
++/**
++ * phoc_motion_render_scrim:
++ * @ctx: The render context
++ * @layer_surface: The layer surface that is drawn next
++ *
++ * Darkens everything below the sheet with the apps so that these stand out from the wallpaper. That's no movement
++ * but part of how the sheet looks, so it's there without animations, too.
++ */
++void
++phoc_motion_render_scrim (PhocRenderContext *ctx, PhocLayerSurface *layer_surface)
++{
++  double alpha, rise, sheet;
++  gboolean moving;
++
++  if (!phoc_layer_surface_is_sheet (layer_surface) || !layer_surface->mapped)
++    return;
++
++  sheet = get_sheet_progress (ctx->output, &moving);
++  if (sheet <= 0.0)
++    return;
++
++  get_home_content (ctx->output, &alpha, &rise);
++  render_black (ctx, alpha * SCRIM_ALPHA * smooth (0.0, 0.6, sheet));
++}
++
++
++/**
++ * phoc_motion_render_back_scrim:
++ * @ctx: The render context
++ *
++ * Darkens the wallpaper around an app that got smaller. To be called before the views are drawn.
++ */
++void
++phoc_motion_render_back_scrim (PhocRenderContext *ctx)
++{
++  if (self.back.output == ctx->output)
++    render_black (ctx, BACK_SCRIM * smooth (0.0, 0.3, self.back.progress));
++}
++
++
++/**
++ * phoc_motion_render_wake:
++ * @ctx: The render context
++ *
++ * To be called when everything else is drawn
++ */
++void
++phoc_motion_render_wake (PhocRenderContext *ctx)
++{
++  Motion *motion = find_kind (ctx->output, MOTION_WAKE);
++
++  if (motion)
++    render_black (ctx, 1.0 - decelerate (CLAMP (motion->t / motion->duration, 0.0, 1.0)));
++}
++
++
++static void
++render_turned (struct wlr_output *wlr_output, struct wlr_texture *texture, double angle, double radius, double alpha)
++{
++  struct wlr_fbox box = { 0, 0, wlr_output->width, wlr_output->height };
++  struct wlr_fbox src = { 0, 0, texture->width, texture->height };
++  double c = cos (angle), n = sin (angle), x = box.width / 2, y = box.height / 2;
++  double m[6] = { c, -n, n, c, x - c * x + n * y, y - n * x - c * y };
++
++  draw_quad (wlr_output->renderer, texture, &src, &box, &box, radius, alpha, m, wlr_output->width, wlr_output->height);
++}
++
++
++/**
++ * phoc_motion_render_turn:
++ * @output: The output
++ * @scene: Everything that's on the output, already drawn for the new transform
++ *
++ * Returns:(nullable): A locked buffer that is to be shown instead of `scene`
++ */
++struct wlr_buffer *
++phoc_motion_render_turn (PhocOutput *output, struct wlr_buffer *scene)
++{
++  struct wlr_output *wlr_output = output->wlr_output;
++  struct wlr_renderer *renderer = wlr_output->renderer;
++  Motion *motion = find_kind (output, MOTION_TURN);
++  double turned, radius, alpha;
++  struct wlr_texture *old = NULL, *new = NULL;
++  struct wlr_render_pass *pass;
++  struct wlr_buffer *buffer;
++
++  g_return_val_if_fail (motion, NULL);
++
++  turned = motion->waiting ? 0.0 : bezier (0.2, 0.0, 0.0, 1.0, motion->t / motion->duration);
++  radius = CORNER * wlr_output->scale * MIN (1.0, 16 * turned * (1 - turned));
++  alpha = 1.0 - smooth (0.08, 0.55, turned);
++
++  buffer = wlr_swapchain_acquire (wlr_output->swapchain);
++  if (!buffer)
++    return NULL;
++
++  if (alpha < 1.0)
++    new = wlr_texture_from_buffer (renderer, scene);
++  if (alpha > 0.0)
++    old = wlr_texture_from_buffer (renderer, self.turn.buffer);
++
++  pass = wlr_renderer_begin_buffer_pass (renderer, buffer, NULL);
++  if (!pass || (!old && !new)) {
++    if (pass)
++      wlr_render_pass_submit (pass);
++    g_clear_pointer (&old, wlr_texture_destroy);
++    g_clear_pointer (&new, wlr_texture_destroy);
++    wlr_buffer_unlock (buffer);
++    return NULL;
++  }
++
++  wlr_render_pass_add_rect (pass, &(struct wlr_render_rect_options) {
++      .box = { .width = wlr_output->width, .height = wlr_output->height },
++      .color = { .a = 1.0 },
++      .blend_mode = WLR_RENDER_BLEND_MODE_NONE,
++    });
++  if (new)
++    render_turned (wlr_output, new, (turned - 1) * self.turn.angle, radius, 1.0);
++  if (old)
++    render_turned (wlr_output, old, turned * self.turn.angle, radius, alpha);
++
++  if (!wlr_render_pass_submit (pass))
++    g_clear_pointer (&buffer, wlr_buffer_unlock);
++
++  g_clear_pointer (&old, wlr_texture_destroy);
++  g_clear_pointer (&new, wlr_texture_destroy);
++  return buffer;
++}
++
++
++/**
++ * phoc_motion_render_ghosts:
++ * @ctx: The render context
++ * @place: What's just been drawn
++ *
++ * Draw what's left of surfaces that are gone already
++ */
++void
++phoc_motion_render_ghosts (PhocRenderContext *ctx, PhocMotionPlace place)
++{
++  for (GList *l = self.motions; l; l = l->next) {
++    Motion *motion = l->data;
++    PhocMotionXform xform;
++
++    if (motion->output != ctx->output || !motion->pieces || motion->place != place)
++      continue;
++
++    get_motion_xform (motion, &motion->box, &xform);
++    for (guint i = 0; i < motion->pieces->len; i++) {
++      Piece *piece = g_ptr_array_index (motion->pieces, i);
++
++      phoc_motion_render_texture (ctx, piece->texture, &piece->src, &piece->box, piece->transform, 1.0, &xform);
++    }
++  }
++}
++
++/* }}} */
++
++/* {{{ measuring, `PHOC_MOTION_STATS=1`, 2 also waits for the graphics chip, 3 also shows where the finger is */
++
++static struct {
++  int     level, frames, missed;
++  gint64  begin, last;
++  double  gap_max, draw, draw_max;
++  GString *gaps;
++} stats = { .level = -1 };
++
++
++void
++phoc_motion_stats_begin (PhocOutput *output)
++{
++  double period, gap;
++
++  if (G_UNLIKELY (stats.level < 0)) {
++    const char *env = g_getenv ("PHOC_MOTION_STATS");
++
++    stats.level = env ? atoi (env) : 0;
++  }
++
++  if (G_LIKELY (!stats.level))
++    return;
++
++  stats.begin = g_get_monotonic_time ();
++  if (!phoc_motion_is_active (output)) {
++    if (stats.frames > 2) {
++      g_message ("STATS %d frames, %d missed, longest gap %.1f ms, drawing %.2f ms, at most %.2f ms, gaps%s",
++                 stats.frames, stats.missed, stats.gap_max, stats.draw / stats.frames, stats.draw_max,
++                 stats.gaps->str);
++    }
++    if (stats.gaps)
++      g_string_free (stats.gaps, TRUE);
++    stats.gaps = NULL;
++    stats.frames = stats.missed = 0;
++    stats.gap_max = stats.draw = stats.draw_max = 0;
++    stats.last = 0;
++    return;
++  }
++
++  if (!stats.gaps)
++    stats.gaps = g_string_new ("");
++
++  period = 1e6 / (output->wlr_output->refresh > 0 ? output->wlr_output->refresh : 60000);
++  gap = stats.last ? (stats.begin - stats.last) / 1000.0 : 0;
++  stats.last = stats.begin;
++  /* A finger that doesn't move needs no new image */
++  if (gap < 100) {
++    stats.gap_max = MAX (stats.gap_max, gap);
++    stats.missed += MAX (0, (int)round (gap / period) - 1);
++    if (gap > 1.5 * period)
++      g_string_append_printf (stats.gaps, " %d:%.0f", stats.frames, gap);
++  }
++  stats.frames++;
++}
++
++
++/* Level 3: where the finger is shown */
++void
++phoc_motion_stats_finger (gint64 when, double x, double y)
++{
++  if (G_UNLIKELY (stats.level > 2))
++    g_message ("FINGER %.3f %.2f %.2f", when / 1000.0, x, y);
++}
++
++
++void
++phoc_motion_stats_finish (PhocOutput *output)
++{
++  if (stats.level > 1 && stats.frames)
++    glFinish ();
++}
++
++
++void
++phoc_motion_stats_end (PhocOutput *output)
++{
++  double draw;
++
++  if (G_LIKELY (stats.level <= 0) || !stats.frames)
++    return;
++
++  draw = (g_get_monotonic_time () - stats.begin) / 1000.0;
++  stats.draw += draw;
++  stats.draw_max = MAX (stats.draw_max, draw);
++}
++
++/* }}} */
+--- a/src/motion.h
++++ b/src/motion.h
+@@ -0,0 +1,99 @@
++/*
++ * Copyright (C) 2026 The Mi 9 SE Fedora port
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++#pragma once
++
++#include "render.h"
++
++#include <glib-object.h>
++#include <wlr/util/box.h>
++
++G_BEGIN_DECLS
++
++typedef struct _PhocLayerSurface PhocLayerSurface;
++
++/**
++ * PhocMotionXform:
++ * @scale: Size relative to the normal one
++ * @tx: Moves the scaled content to the right, layout pixels of the output
++ * @ty: Moves the scaled content down
++ * @alpha: Multiplied with the alpha the surface has already
++ * @clip: What is visible, in layout pixels of the output. Everything if empty.
++ * @radius: Radius of the rounded corners of `clip`
++ *
++ * How a surface is drawn while it moves. Where it is for input doesn't change.
++ */
++typedef struct _PhocMotionXform {
++  double          scale;
++  double          tx, ty;
++  double          alpha;
++  struct wlr_fbox clip;
++  double          radius;
++} PhocMotionXform;
++
++typedef enum {
++  PHOC_MOTION_PLACE_VIEWS,
++  PHOC_MOTION_PLACE_TOP,
++  PHOC_MOTION_PLACE_OVERLAY,
++} PhocMotionPlace;
++
++gboolean phoc_motion_is_enabled          (void);
++void     phoc_motion_touch               (double lx, double ly);
++
++void     phoc_motion_view_mapped         (PhocView *view);
++void     phoc_motion_view_unmapped       (PhocView *view);
++void     phoc_motion_layer_mapped        (PhocLayerSurface *layer_surface);
++void     phoc_motion_layer_unmapped      (PhocLayerSurface *layer_surface);
++
++double   phoc_motion_quantize            (PhocOutput *output, double dt);
++gboolean phoc_motion_is_active           (PhocOutput *output);
++gboolean phoc_motion_views_on_top        (PhocOutput *output);
++gboolean phoc_motion_is_raised           (PhocOutput *output, PhocLayerSurface *layer_surface);
++gboolean phoc_motion_get_view_xform      (PhocOutput *output, PhocView *view, PhocMotionXform *xform);
++int      phoc_motion_get_layer_xforms    (PhocOutput       *output,
++                                          PhocLayerSurface *layer_surface,
++                                          PhocMotionXform   xforms[2]);
++
++void     phoc_motion_output_on           (PhocOutput *output);
++gboolean phoc_motion_turn_begin          (PhocOutput              *output,
++                                          struct wlr_buffer       *buffer,
++                                          enum wl_output_transform from);
++void     phoc_motion_turn_arranged       (PhocOutput *output);
++gboolean phoc_motion_is_turning          (PhocOutput *output);
++struct wlr_buffer *phoc_motion_render_turn (PhocOutput *output, struct wlr_buffer *scene);
++gboolean phoc_motion_only_moves          (PhocOutput *output);
++
++gboolean phoc_motion_has_samples         (void);
++
++void     phoc_motion_stats_begin         (PhocOutput *output);
++void     phoc_motion_stats_finger        (gint64 when, double x, double y);
++void     phoc_motion_stats_finish        (PhocOutput *output);
++void     phoc_motion_stats_end           (PhocOutput *output);
++
++void     phoc_motion_render_scrim        (PhocRenderContext *ctx, PhocLayerSurface *layer_surface);
++void     phoc_motion_render_ghosts       (PhocRenderContext *ctx, PhocMotionPlace place);
++void     phoc_motion_render_back_scrim   (PhocRenderContext *ctx);
++void     phoc_motion_render_wake         (PhocRenderContext *ctx);
++
++gboolean  phoc_motion_switch_begin       (PhocOutput *output, double x);
++void      phoc_motion_switch_update      (double x);
++void      phoc_motion_switch_show        (double x);
++PhocView *phoc_motion_switch_end         (void);
++gboolean  phoc_motion_switch_shows       (PhocView *view);
++
++gboolean  phoc_motion_back_begin         (PhocOutput *output, gboolean left);
++void      phoc_motion_back_update        (double x, double y);
++void      phoc_motion_back_end           (void);
++
++gboolean phoc_motion_render_texture      (PhocRenderContext      *ctx,
++                                          struct wlr_texture     *texture,
++                                          const struct wlr_fbox  *src,
++                                          const struct wlr_fbox  *box,
++                                          enum wl_output_transform transform,
++                                          double                  alpha,
++                                          const PhocMotionXform  *xform);
++
++G_END_DECLS
+--- a/src/output.c
++++ b/src/output.c
+@@ -10,6 +10,7 @@
+ #include "layer-shell-effects.h"
+ #include "layer-shell.h"
+ #include "layout-transaction.h"
++#include "motion.h"
+ #include "output-cutouts.h"
+ #include "output-shield.h"
+ #include "output.h"
+@@ -79,6 +80,18 @@
+   GSList  *debug_damage;    /* (element-type: PhocDebugDamageRegion) */
+ 
+   struct wlr_damage_ring damage_ring;
++  /* What is new on the output, set when everything is drawn just because something moves */
++  pixman_region32_t      changed;
++  gboolean               only_moves;
++  gboolean               was_off;
++
++  struct wl_listener     present;
++  gint64                 presented_us;
++
++  /* What's on the display and how that was drawn, NULL if it wasn't us */
++  struct wlr_buffer       *front;
++  enum wl_output_transform front_transform;
++  guint                    retry_id;
+ } PhocOutputPrivate;
+ 
+ static void phoc_output_initable_iface_init (GInitableIface *iface);
+@@ -131,7 +144,9 @@
+     return;
+ 
+   priv->modeset_shield = FALSE;
+-  phoc_output_lower_shield (self, PHOC_EASING_EASE_OUT_QUINT, 150);
++  phoc_motion_turn_arranged (self);
++  if (phoc_output_shield_is_raised (priv->shield))
++    phoc_output_lower_shield (self, PHOC_EASING_EASE_OUT_QUINT, 150);
+ }
+ 
+ 
+@@ -294,6 +309,7 @@
+ 
+   wl_list_init (&priv->damage.link);
+   wl_list_init (&priv->frame.link);
++  wl_list_init (&priv->present.link);
+   wl_list_init (&priv->needs_frame.link);
+   wl_list_init (&priv->request_state.link);
+   wl_list_init (&self->commit.link);
+@@ -351,6 +367,7 @@
+   wl_list_remove (&priv->request_state.link);
+   wl_list_remove (&priv->damage.link);
+   wl_list_remove (&priv->frame.link);
++  wl_list_remove (&priv->present.link);
+   wl_list_remove (&priv->needs_frame.link);
+   wl_list_remove (&self->commit.link);
+   wl_list_remove (&self->output_destroy.link);
+@@ -553,6 +570,43 @@
+ }
+ 
+ 
++static void
++set_front (PhocOutput *self, struct wlr_buffer *buffer)
++{
++  PhocOutputPrivate *priv = phoc_output_get_instance_private (self);
++
++  if (buffer)
++    wlr_buffer_lock (buffer);
++  g_clear_pointer (&priv->front, wlr_buffer_unlock);
++  priv->front = buffer;
++  priv->front_transform = self->wlr_output->transform;
++}
++
++
++static gboolean
++on_retry (gpointer data)
++{
++  PhocOutput *self = PHOC_OUTPUT (data);
++  PhocOutputPrivate *priv = phoc_output_get_instance_private (self);
++
++  priv->retry_id = 0;
++  phoc_output_damage_whole (self);
++  return G_SOURCE_REMOVE;
++}
++
++
++/* The driver was still busy with the image before. Nobody would ask for this one again when it was the last one of a
++ * movement. Not at once as the driver needs up to one refresh cycle. */
++static void
++retry_draw (PhocOutput *self)
++{
++  PhocOutputPrivate *priv = phoc_output_get_instance_private (self);
++
++  if (!priv->retry_id)
++    priv->retry_id = g_timeout_add (5, on_retry, self);
++}
++
++
+ PHOC_TRACE_NO_INLINE static void
+ phoc_output_draw (PhocOutput *self)
+ {
+@@ -580,14 +634,16 @@
+   if (G_UNLIKELY (priv->gamma_lut_changed))
+     phoc_output_set_gamma_lut (self, &pending);
+ 
+-  wlr_output_state_set_damage (&pending, &priv->damage_ring.current);
++  wlr_output_state_set_damage (&pending, priv->only_moves ? &priv->changed : &priv->damage_ring.current);
+ 
+   /* Check if we can delegate the fullscreen surface to the output */
+-  if (self->fullscreen_view)
++  if (self->fullscreen_view && !phoc_motion_is_active (self))
+     scanned_out = scan_out_fullscreen_view (self, self->fullscreen_view, &pending);
+ 
+-  if (scanned_out)
++  if (scanned_out) {
++    set_front (self, NULL);
+     goto out;
++  }
+ 
+   if (!wlr_output_configure_primary_swapchain (wlr_output, &pending, &wlr_output->swapchain))
+     goto out;
+@@ -623,11 +679,23 @@
+     goto out;
+   }
+ 
++  if (phoc_motion_is_turning (self)) {
++    struct wlr_buffer *turned = phoc_motion_render_turn (self, buffer);
++
++    wlr_buffer_unlock (buffer);
++    /* Better the old image than one that isn't turned */
++    if (!turned)
++      goto out;
++    buffer = turned;
++  }
++
+   wlr_output_state_set_buffer (&pending, buffer);
+-  wlr_buffer_unlock (buffer);
+ 
+-  if (!wlr_output_commit_state (wlr_output, &pending))
+-    goto out;
++  if (wlr_output_commit_state (wlr_output, &pending))
++    set_front (self, buffer);
++  else
++    retry_draw (self);
++  wlr_buffer_unlock (buffer);
+ 
+  out:
+   wlr_output_state_finish (&pending);
+@@ -639,12 +707,46 @@
+ 
+ 
+ static void
++phoc_output_handle_present (struct wl_listener *listener, void *data)
++{
++  PhocOutputPrivate *priv = wl_container_of (listener, priv, present);
++  struct wlr_output_event_present *event = data;
++
++  if (event->presented)
++    priv->presented_us = event->when.tv_sec * G_USEC_PER_SEC + event->when.tv_nsec / 1000;
++}
++
++
++/* What the finger drags is where the finger was at an even pace, not where it was when we happen to draw */
++static void
++sample_cursors (PhocOutput *self)
++{
++  PhocOutputPrivate *priv = phoc_output_get_instance_private (self);
++  PhocInput *input = phoc_server_get_input (phoc_server_get_default ());
++  gint64 when = priv->presented_us, now = g_get_monotonic_time ();
++
++  if (when > now || now - when > 12000)
++    when = now;
++
++  for (GSList *l = phoc_input_get_seats (input); l; l = l->next) {
++    PhocSeat *seat = PHOC_SEAT (l->data);
++
++    /* Once more with the next image, even if that looks the same */
++    if (!phoc_cursor_sample (phoc_seat_get_cursor (seat), self, when))
++      wlr_output_update_needs_frame (self->wlr_output);
++  }
++}
++
++
++static void
+ phoc_output_handle_frame (struct wl_listener *listener, void *data)
+ {
+   PhocOutputPrivate *priv = wl_container_of (listener, priv, frame);
+   PhocOutput *self = PHOC_OUTPUT_SELF (priv);
+   struct timespec now;
+ 
++  sample_cursors (self);
++
+   /* Process all registered frame callbacks */
+   GSList *l = priv->frame_callbacks;
+   while (l != NULL) {
+@@ -667,10 +769,20 @@
+     phoc_output_damage_box (self, &box);
+   }
+ 
++  if (phoc_motion_is_active (self)) {
++    priv->only_moves = phoc_motion_only_moves (self);
++    if (priv->only_moves)
++      pixman_region32_copy (&priv->changed, &priv->damage_ring.current);
++    phoc_output_damage_whole (self);
++  }
++
+   build_debug_damage_tracking (self);
+ 
+   /* Repaint the output */
++  phoc_motion_stats_begin (self);
+   phoc_output_draw (self);
++  phoc_motion_stats_end (self);
++  priv->only_moves = FALSE;
+ 
+   /* Send frame done events to all visible surfaces */
+   clock_gettime (CLOCK_MONOTONIC, &now);
+@@ -720,9 +832,17 @@
+   if (event->state->committed & (WLR_OUTPUT_STATE_MODE |
+                                  WLR_OUTPUT_STATE_SCALE |
+                                  WLR_OUTPUT_STATE_TRANSFORM)) {
+-    gboolean configure_sent;
++    gboolean configure_sent, turns;
+ 
++    turns = event->state->committed & WLR_OUTPUT_STATE_TRANSFORM &&
++      phoc_motion_turn_begin (self, priv->front, priv->front_transform);
+     configure_sent = phoc_layer_shell_arrange (self);
++    if (turns) {
++      if (configure_sent)
++        priv->modeset_shield = TRUE;
++      else
++        phoc_motion_turn_arranged (self);
++    }
+     /* The arranging of the layer surfaces will kick of a transaction,
+      * dim screen until this finished to avoid flickering */
+     if (configure_sent &&
+@@ -744,7 +864,12 @@
+   if (event->state->committed & WLR_OUTPUT_STATE_ENABLED && self->wlr_output->enabled) {
+     priv->gamma_lut_changed = TRUE;
+     wlr_output_schedule_frame (self->wlr_output);
++    if (priv->was_off)
++      phoc_motion_output_on (self);
+   }
++  priv->was_off = !self->wlr_output->enabled;
++  if (priv->was_off)
++    set_front (self, NULL);
+ 
+   if (event->state->committed & WLR_OUTPUT_STATE_SCALE)
+     phoc_output_for_each_surface (self, update_output_scale_iterator, NULL, FALSE);
+@@ -1036,6 +1161,7 @@
+   }
+ 
+   wlr_damage_ring_init (&priv->damage_ring);
++  pixman_region32_init (&priv->changed);
+   phoc_output_damage_whole (self);
+ 
+   self->output_destroy.notify = phoc_output_handle_destroy;
+@@ -1049,6 +1175,8 @@
+ 
+   priv->frame.notify = phoc_output_handle_frame;
+   wl_signal_add (&self->wlr_output->events.frame, &priv->frame);
++  priv->present.notify = phoc_output_handle_present;
++  wl_signal_add (&self->wlr_output->events.present, &priv->present);
+ 
+   priv->needs_frame.notify = phoc_output_handle_needs_frame;
+   wl_signal_add (&self->wlr_output->events.needs_frame, &priv->needs_frame);
+@@ -1127,6 +1255,9 @@
+   update_output_manager_config (desktop);
+ 
+   wlr_damage_ring_finish (&priv->damage_ring);
++  pixman_region32_fini (&priv->changed);
++  g_clear_handle_id (&priv->retry_id, g_source_remove);
++  g_clear_pointer (&priv->front, wlr_buffer_unlock);
+ 
+   /* Remove all frame callbacks, this will also free associated user data */
+   g_clear_slist (&priv->frame_callbacks,
+--- a/src/render.c
++++ b/src/render.c
+@@ -18,6 +18,7 @@
+ #include "cursor.h"
+ #include "input.h"
+ #include "layer-surface.h"
++#include "motion.h"
+ #include "render-private.h"
+ #include "render.h"
+ #include "seat.h"
+@@ -255,6 +256,24 @@
+   struct wlr_fbox src_box;
+   wlr_surface_get_buffer_source_box (surface, &src_box);
+ 
++  if (ctx->xform) {
++    alpha_modifier_state = wlr_alpha_modifier_v1_get_surface_state (surface);
++    if (alpha_modifier_state)
++      alpha *= (float)alpha_modifier_state->multiplier;
++
++    phoc_motion_render_texture (ctx,
++                                texture,
++                                &src_box,
++                                &(struct wlr_fbox) {
++                                  box->x * scale, box->y * scale, box->width * scale, box->height * scale
++                                },
++                                surface->current.transform,
++                                alpha,
++                                ctx->xform);
++    wlr_presentation_surface_scanned_out_on_output (surface, wlr_output);
++    return;
++  }
++
+   struct wlr_box dst_box = *box;
+   struct wlr_box clip_box = *box;
+ 
+@@ -310,8 +329,17 @@
+   if (phoc_view_is_fullscreen (view) && phoc_view_get_fullscreen_output (view) != output)
+     return;
+ 
++  PhocMotionXform xform;
++
+   ctx->alpha = phoc_view_get_alpha (view);
+ 
++  if (phoc_motion_get_view_xform (output, view, &xform)) {
++    ctx->xform = &xform;
++    phoc_output_view_for_each_surface (output, view, render_surface_iterator, ctx);
++    ctx->xform = NULL;
++    return;
++  }
++
+   if (!phoc_view_is_fullscreen (view))
+     render_blings (output, view, ctx);
+ 
+@@ -320,14 +348,48 @@
+ 
+ 
+ static void
+-render_layer (enum zwlr_layer_shell_v1_layer layer, PhocRenderContext *ctx)
++render_views (PhocOutput *output, PhocDesktop *desktop, PhocWorkspace *workspace, PhocRenderContext *ctx)
+ {
+-  GQueue *layer_surfaces = phoc_output_get_layer_surfaces_for_layer (ctx->output, layer);
++  for (GList *l = phoc_workspace_get_views (workspace)->tail; l; l = l->prev) {
++    PhocView *view = PHOC_VIEW (l->data);
++
++    if (phoc_desktop_view_check_visibility (desktop, view))
++      render_view (output, view, ctx);
++  }
++
++  phoc_motion_render_ghosts (ctx, PHOC_MOTION_PLACE_VIEWS);
++}
++
+ 
++static void
++render_layer_surfaces (GQueue *layer_surfaces, gboolean raised, PhocRenderContext *ctx)
++{
+   for (GList *l = layer_surfaces->head; l; l = l->next) {
+     PhocLayerSurface *layer_surface = PHOC_LAYER_SURFACE (l->data);
+ 
++    if (phoc_motion_is_raised (ctx->output, layer_surface) != raised)
++      continue;
++
++    PhocMotionXform xforms[2];
++    int n_xforms = phoc_motion_get_layer_xforms (ctx->output, layer_surface, xforms);
++
++    phoc_motion_render_scrim (ctx, layer_surface);
++
+     ctx->alpha = phoc_layer_surface_get_alpha (layer_surface);
++    if (n_xforms) {
++      /* An alpha of zero is no reason not to draw it, the movement can know better */
++      ctx->alpha = MAX (ctx->alpha, 0.001);
++      for (int i = 0; i < n_xforms; i++) {
++        ctx->xform = &xforms[i];
++        phoc_output_layer_surface_for_each_surface (ctx->output,
++                                                    layer_surface,
++                                                    render_surface_iterator,
++                                                    ctx);
++      }
++      ctx->xform = NULL;
++      continue;
++    }
++
+     phoc_output_layer_surface_for_each_surface (ctx->output,
+                                                 layer_surface,
+                                                 render_surface_iterator,
+@@ -337,6 +399,16 @@
+ 
+ 
+ static void
++render_layer (enum zwlr_layer_shell_v1_layer layer, PhocRenderContext *ctx)
++{
++  GQueue *layer_surfaces = phoc_output_get_layer_surfaces_for_layer (ctx->output, layer);
++
++  render_layer_surfaces (layer_surfaces, FALSE, ctx);
++  render_layer_surfaces (layer_surfaces, TRUE, ctx);
++}
++
++
++static void
+ render_unmanaged_surfaces (PhocRenderer *self, PhocWorkspace *workspace, PhocRenderContext *ctx)
+ {
+   for (GList *l = phoc_workspace_get_unmanaged (workspace)->tail; l; l = l->prev) {
+@@ -560,6 +632,7 @@
+   PhocDesktop *desktop = phoc_server_get_desktop (server);
+   PhocWorkspace *workspace = phoc_desktop_get_active_workspace (desktop);
+   pixman_region32_t *damage = ctx->damage;
++  gboolean views_on_top;
+ 
+   g_assert (PHOC_IS_RENDERER (self));
+ 
+@@ -575,6 +648,8 @@
+                               .clip = damage,
+                             });
+ 
++  views_on_top = phoc_motion_views_on_top (output);
++
+   /* If a view is fullscreen on this output, render it */
+   if (output->fullscreen_view && phoc_workspace_has_view (workspace, output->fullscreen_view)) {
+     PhocView *view = output->fullscreen_view;
+@@ -605,11 +680,9 @@
+     render_layer (ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM, ctx);
+ 
+     /* Render all views */
+-    for (GList *l = phoc_workspace_get_views (workspace)->tail; l; l = l->prev) {
+-      PhocView *view = PHOC_VIEW (l->data);
+-
+-      if (phoc_desktop_view_check_visibility (desktop, view))
+-        render_view (output, view, ctx);
++    if (!views_on_top) {
++      phoc_motion_render_back_scrim (ctx);
++      render_views (output, desktop, workspace, ctx);
+     }
+ 
+     /* Render unmanaged XWayland surfaces */
+@@ -617,10 +690,17 @@
+ 
+     /* Render top layer above views */
+     render_layer (ZWLR_LAYER_SHELL_V1_LAYER_TOP, ctx);
++    /* The home surface comes up behind the views */
++    if (views_on_top)
++      render_views (output, desktop, workspace, ctx);
++    phoc_motion_render_ghosts (ctx, PHOC_MOTION_PLACE_TOP);
+   }
+   render_drag_icons (phoc_server_get_input (server), ctx);
+ 
+   render_layer (ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, ctx);
++  phoc_motion_render_ghosts (ctx, PHOC_MOTION_PLACE_OVERLAY);
++  phoc_motion_render_wake (ctx);
++  phoc_motion_stats_finish (output);
+ 
+   render_output_blings (output, ctx);
+ 
+--- a/src/render.h
++++ b/src/render.h
+@@ -25,6 +25,8 @@
+   float                       alpha;
+   struct wlr_render_pass     *render_pass;
+   enum wlr_scale_filter_mode  tex_filter;
++  /* How what's drawn moves, NULL if it doesn't */
++  const struct _PhocMotionXform *xform;
+ } PhocRenderContext;
+ 
+ 
+--- a/src/seat.c
++++ b/src/seat.c
+@@ -732,7 +732,8 @@
+   if (self->pointers != NULL)
+     caps |= WL_SEAT_CAPABILITY_POINTER;
+ 
+-  if (self->touch != NULL)
++  if (self->touch != NULL ||
++      phoc_server_check_debug_flags (phoc_server_get_default (), PHOC_SERVER_DEBUG_FLAG_POINTER_TOUCH))
+     caps |= WL_SEAT_CAPABILITY_TOUCH;
+ 
+   wlr_seat_set_capabilities (self->seat, caps);
+--- a/src/server.h
++++ b/src/server.h
+@@ -51,6 +51,7 @@
+   PHOC_SERVER_DEBUG_FLAG_IGNORE_STATES      = 1 << 8,
+   PHOC_SERVER_DEBUG_FLAG_DAMAGE_WHOLE       = 1 << 9,
+   PHOC_SERVER_DEBUG_FLAG_FAKE_BUILTIN       = 1 << 10,
++  PHOC_SERVER_DEBUG_FLAG_POINTER_TOUCH      = 1 << 11,
+ } PhocServerDebugFlags;
+ 
+ 
+--- a/src/view.c
++++ b/src/view.c
+@@ -10,6 +10,7 @@
+ #include "desktop.h"
+ #include "focus-frame.h"
+ #include "input.h"
++#include "motion.h"
+ #include "seat.h"
+ #include "server.h"
+ #include "subsurface.h"
+@@ -1428,6 +1429,7 @@
+ 
+   phoc_desktop_insert_view (desktop, self);
+   phoc_view_damage_whole (self);
++  phoc_motion_view_mapped (self);
+   phoc_input_update_cursor_focus (input);
+   priv->pid = PHOC_VIEW_GET_CLASS (self)->get_pid (self);
+ 
+@@ -1438,6 +1440,7 @@
+                               self);
+ 
+   if (phoc_desktop_get_enable_animations (desktop)
++      && !phoc_motion_is_enabled ()
+       && self->parent == NULL
+       && !phoc_view_want_auto_maximize (self)) {
+     g_autoptr (PhocTimedAnimation) fade_anim = NULL;
+@@ -1491,6 +1494,7 @@
+ 
+   bool was_visible = phoc_desktop_view_check_visibility (desktop, self);
+ 
++  phoc_motion_view_unmapped (self);
+   phoc_view_damage_whole (self);
+ 
+   wl_list_remove (&priv->surface_new_subsurface.link);
+--- a/tests/test-xdg-decoration.c
++++ b/tests/test-xdg-decoration.c
+@@ -26,7 +26,9 @@
+   /* As per protocol we need to set decoration before attaching a buffer */
+   zxdg_toplevel_decoration_v1_set_mode (toplevel_decoration,
+                                         ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+-  wl_display_dispatch (globals->display);
++  /* Any event would do for a dispatch, the configure is sent when the server is idle */
++  wl_display_roundtrip (globals->display);
++  wl_display_roundtrip (globals->display);
+ 
+   phoc_test_xdg_update_buffer (globals, xs, color);
+   wl_display_flush (globals->display);
+@@ -35,7 +37,9 @@
+ 
+   zxdg_toplevel_decoration_v1_set_mode (toplevel_decoration,
+                                         ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+-  wl_display_dispatch (globals->display);
++  /* Any event would do for a dispatch, the configure is sent when the server is idle */
++  wl_display_roundtrip (globals->display);
++  wl_display_roundtrip (globals->display);
+   phoc_test_xdg_update_buffer (globals, xs, color);
+ 
+   phoc_assert_screenshot (globals, "test-xdg-decoration-client-side-1.png");

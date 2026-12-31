@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+# Calendar waits in the background with its window already built, so that opening it (app list,
+# date, agenda and event widgets) takes tenths of a second instead of nearly two seconds.
+# Started 30 s after login by the timer, or at once when something opens Calendar before that
+# (the D-Bus service file in /usr/local/share/dbus-1/services points here).
+[Unit]
+Description=Calendar, kept ready in the background (grus-keep)
+PartOf=gnome-session.target
+After=gnome-session-initialized.target
+
+[Service]
+Type=dbus
+BusName=org.gnome.Calendar
+Slice=app.slice
+Environment=LD_PRELOAD=/usr/lib64/grus/grus-keep.so
+Environment=GRUS_KEEP=warm
+ExecStart=/usr/bin/gnome-calendar --gapplication-service
+Restart=no

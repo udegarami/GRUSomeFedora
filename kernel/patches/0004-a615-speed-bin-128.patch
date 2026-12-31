@@ -1,0 +1,14 @@
+Subject: drm/msm/a6xx: add speed bin 128 of the Adreno 616
+
+The value fused into this phone; at most 610 MHz according to Xiaomi's table.
+
+--- a/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
++++ b/drivers/gpu/drm/msm/adreno/a6xx_catalog.c
+@@ -755,6 +755,7 @@
+ 			{ 0,   0 },
+ 			{ 90,  0 },
+ 			{ 105, 1 },
++			{ 128, 4 },
+ 			{ 146, 2 },
+ 			{ 163, 3 },
+ 		),

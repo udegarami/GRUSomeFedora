@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Video encoder and decoder of the Mi 9 SE
+After=graphical.target
+ConditionPathExists=!/proc/device-tree/soc@0/video-codec@aa00000/firmware-name
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/grus-video-chip
+
+[Install]
+WantedBy=graphical.target

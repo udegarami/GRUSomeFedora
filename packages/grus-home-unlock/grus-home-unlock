@@ -1,0 +1,163 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""Stay unlocked at home (off unless the user switches it on in Settings > Phone > Unlocking at Home).
+
+While all of this holds, the lock screen opens with a swipe, without the code:
+  - the user switched it on and chose at least one saved Wi-Fi network as "home",
+  - the phone is connected to one of them right now, and that network has a password (so the access point proved that
+    it knows it; an open network or a network that merely has the same name does not count),
+  - the code was entered in this session, not longer ago than HOURS (after a restart the code comes first),
+  - the phone is not on its way into sleep or just out of it (the code is asked again until the Wi-Fi link is seen alive).
+In every other case, and whenever this program stops or fails, the code is required.
+
+How: Phosh's own setting sm.puri.phosh.lockscreen require-unlock. Config ~/.config/grus/home-unlock, state for the
+settings page in $XDG_RUNTIME_DIR/grus-home-unlock. "grus-home-unlock reset" puts the code back (used when the service stops).
+"""
+import configparser, os, sys, time
+
+HOURS = 4
+SECURE = ('wpa-psk', 'sae', 'wpa-eap', 'wpa-eap-suite-b-192')
+SETTLE = 1.0  # s the code must have been required before an unlock counts as "with the code"
+
+
+def paths():
+    from gi.repository import GLib
+    return os.path.join(GLib.get_user_config_dir(), 'grus', 'home-unlock'), os.path.join(GLib.get_user_runtime_dir(), 'grus-home-unlock')
+
+
+def load(path):
+    c = configparser.ConfigParser(); c.read_dict({'home': {'on': 'false', 'networks': ''}})
+    try: c.read(path)
+    except (configparser.Error, OSError): pass
+    return c
+
+
+def save(path, c):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    with open(path + '.new', 'w') as f: c.write(f)
+    os.replace(path + '.new', path)
+
+
+class Guard:
+    """The decision, apart from the system it talks to (io): io.config() -> (on, networks), io.wifi(networks) -> bool,
+    io.require(bool), io.clock() -> seconds that also run during sleep, io.note(code_time, reason)"""
+    def __init__(self, io, locked, code=None):
+        self.io = io; self.locked = locked; self.code = code; self.required = None; self.since = 0; self.asleep = False; self.reason = ''
+
+    def need(self):
+        try:
+            on, networks = self.io.config()
+            if not on: return None, 'switched off'
+            if self.asleep: return True, 'the phone sleeps'
+            if self.code is None: return True, 'waiting for the first unlock with the code'
+            if self.io.clock() - self.code >= HOURS * 3600: return True, 'the code was entered more than %d hours ago' % HOURS
+            if not networks: return True, 'no home network chosen'
+            if not self.io.wifi(networks): return True, 'not on a home network'
+            return False, 'at home'
+        except Exception as e:  # whatever goes wrong: the code
+            return True, 'error: %s' % e
+
+    def evaluate(self):
+        need, reason = self.need()
+        if need is None:
+            # off: the setting is the user's again; put the code back once if it was us who took it away
+            if self.required is False: self.io.require(True)
+            self.required = None
+        elif need != self.required:
+            self.io.require(need); self.required = need; self.since = self.io.clock()
+        if reason != self.reason: self.reason = reason; self.io.note(self.code, reason)
+
+    def lock_changed(self, locked):
+        was = self.locked; self.locked = locked
+        if was and not locked and self.required and self.io.clock() - self.since >= SETTLE:
+            self.code = self.io.clock(); self.reason = ''  # opened with the code
+        self.evaluate()
+
+    def sleep_changed(self, asleep):
+        self.asleep = asleep; self.evaluate()
+
+
+def main():
+    import gi
+    from gi.repository import Gio, GLib
+    conf, state = paths()
+    NM = 'org.freedesktop.NetworkManager'; L1 = 'org.freedesktop.login1'; PROPS = 'org.freedesktop.DBus.Properties'
+    lock = Gio.Settings.new('sm.puri.phosh.lockscreen')
+    if len(sys.argv) > 1 and sys.argv[1] == 'reset':
+        if load(conf)['home'].getboolean('on', fallback=False) or os.path.exists(state):
+            lock.set_boolean('require-unlock', True); Gio.Settings.sync()
+            try: os.unlink(state)
+            except OSError: pass
+        return 0
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+
+    def call(name, path, iface, method, args=None, kind=None):
+        return bus.call_sync(name, path, iface, method, args, kind, Gio.DBusCallFlags.NONE, 3000, None).unpack()
+
+    def prop(name, path, iface, key): return call(name, path, PROPS, 'Get', GLib.Variant('(ss)', (iface, key)))[0]
+
+    class IO:
+        def config(self):
+            c = load(conf)['home']; return c.getboolean('on', fallback=False), set(c.get('networks', '').split())
+
+        def wifi(self, networks):
+            for path in prop(NM, '/org/freedesktop/NetworkManager', NM, 'ActiveConnections'):
+                p = call(NM, path, PROPS, 'GetAll', GLib.Variant('(s)', (NM + '.Connection.Active',)))[0]
+                if p.get('Type') != '802-11-wireless' or p.get('State') != 2 or p.get('Uuid') not in networks: continue
+                s = call(NM, p['Connection'], NM + '.Settings.Connection', 'GetSettings')[0]
+                if s.get('802-11-wireless-security', {}).get('key-mgmt') not in SECURE: continue
+                if any(prop(NM, d, NM + '.Device', 'State') == 100 for d in p.get('Devices', [])): return True
+            return False
+
+        def require(self, need):
+            lock.set_boolean('require-unlock', need); Gio.Settings.sync()
+            print('code %s' % ('required' if need else 'not required'), flush=True)
+
+        def clock(self): return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+        def note(self, code, reason):
+            print(reason, flush=True)
+            try:
+                with open(state + '.new', 'w') as f: f.write('code=%s\nreason=%s\n' % ('' if code is None else '%.0f' % code, reason))
+                os.replace(state + '.new', state)
+            except OSError: pass
+
+    code = None
+    try:
+        for line in open(state):
+            if line.startswith('code=') and line.strip() != 'code=': code = float(line[5:])
+    except (OSError, ValueError): pass
+    session = prop(L1, '/org/freedesktop/login1/user/self', L1 + '.User', 'Display')[1]
+    guard = Guard(IO(), prop(L1, session, L1 + '.Session', 'LockedHint'), code)
+    if code is not None and code > guard.io.clock(): guard.code = None  # from before a restart
+    hold = {}
+
+    def inhibit():
+        try:
+            r, fds = bus.call_with_unix_fd_list_sync(L1, '/org/freedesktop/login1', L1 + '.Manager', 'Inhibit', GLib.Variant('(ssss)', ('sleep', 'grus-home-unlock', 'ask for the code again before sleeping', 'delay')), None, Gio.DBusCallFlags.NONE, 3000, None, None)
+            hold['fd'] = fds.get(r.unpack()[0])
+        except GLib.Error as e: print('no sleep delay: %s' % e.message, flush=True)
+
+    def on_sleep(c, sender, path, iface, signal, args):
+        asleep = args.unpack()[0]; guard.sleep_changed(asleep)
+        if asleep:
+            if 'fd' in hold: os.close(hold.pop('fd'))
+        else: inhibit()
+
+    def on_session(c, sender, path, iface, signal, args):
+        changed = args.unpack()[1]
+        if 'LockedHint' in changed: guard.lock_changed(changed['LockedHint'])
+
+    def on_any(*_): guard.evaluate(); return True
+
+    bus.signal_subscribe(L1, L1 + '.Manager', 'PrepareForSleep', '/org/freedesktop/login1', None, Gio.DBusSignalFlags.NONE, on_sleep)
+    bus.signal_subscribe(L1, PROPS, 'PropertiesChanged', session, None, Gio.DBusSignalFlags.NONE, on_session)
+    for iface in (NM, NM + '.Connection.Active'):
+        bus.signal_subscribe(NM, PROPS, 'PropertiesChanged', None, iface, Gio.DBusSignalFlags.NONE, on_any)
+    monitor = Gio.File.new_for_path(conf).monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, None); monitor.connect('changed', on_any)
+    GLib.timeout_add_seconds(300, on_any)  # the hours run out
+    inhibit(); guard.evaluate()
+    GLib.MainLoop().run()
+
+
+if __name__ == '__main__': sys.exit(main())

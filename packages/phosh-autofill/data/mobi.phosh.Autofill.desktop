@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Passwords
+Name[de]=Passwörter
+Name[fr]=Mots de passe
+Name[it]=Password
+Name[es]=Contraseñas
+Name[pt]=Senhas
+Comment=Fill in logins from your Bitwarden vault
+Exec=phosh-autofill
+Icon=mobi.phosh.Autofill
+NoDisplay=true
+Categories=GNOME;GTK;Utility;X-Phone-Settings;
+X-Purism-FormFactor=Workstation;Mobile;

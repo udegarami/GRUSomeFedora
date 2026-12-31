@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+# The Mi 9 SE port's own packages. For now a folder on the phone that is filled over USB; online later.
+[grus]
+name=Mi 9 SE port
+baseurl=file:///var/lib/grus-repo
+enabled=1
+gpgcheck=0
+priority=10
+metadata_expire=0
+skip_if_unavailable=1

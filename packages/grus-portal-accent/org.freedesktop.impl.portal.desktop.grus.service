@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT
+[D-BUS Service]
+Name=org.freedesktop.impl.portal.desktop.grus
+Exec=/usr/libexec/grus-portal-accent

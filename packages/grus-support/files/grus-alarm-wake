@@ -1,0 +1,81 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""Mi 9 SE: make alarms of the GNOME Clocks app work with sleep.
+grus-alarm-wake pre   before suspend: program the RTC to wake the phone shortly before the next alarm
+grus-alarm-wake post  after resume: if an alarm is due, keep the phone awake long enough to ring
+grus-alarm-wake show  print the upcoming wake times
+Days of the week are ignored on purpose (an alarm set for weekdays also wakes the phone on Sunday, where nothing rings
+and it goes back to sleep): cheap, and independent of how the app stores the days. Snooze repeats are covered too.
+"""
+import re, subprocess, sys, time, datetime, os, pwd
+
+USER = os.environ.get("GRUS_ALARM_USER") or pwd.getpwuid(1000).pw_name
+LEAD = 20          # wake this many seconds before the alarm
+SNOOZES = 6        # also wake for this many snooze repeats after each alarm
+AWAKE = 120        # after an alarm wake-up keep the phone awake this long
+FLAG = "/run/grus-awake"
+EVERY = "/run/grus-wake-every"   # written by grus-autosleep: wake after this many seconds at the latest (messengers)
+
+def read_alarms():
+    try:
+        out = subprocess.run(["runuser", "-u", USER, "--", "dconf", "read", "/org/gnome/clocks/alarms"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return []
+    return parse(out)
+
+def parse(text):
+    alarms = []
+    # one dictionary per alarm; names may contain anything, so only look at the typed fields
+    for chunk in re.split(r"\}\s*,\s*\{", text):
+        def num(key, default=None):
+            m = re.search(r"'%s':\s*<(?:\w+ )?(-?\d+)>" % key, chunk)
+            return int(m.group(1)) if m else default
+        active = re.search(r"'active':\s*<(true|false)>", chunk)
+        hour, minute = num("hour"), num("minute")
+        if hour is None or minute is None or (active and active.group(1) == "false"):
+            continue
+        alarms.append((hour, minute, max(1, num("snooze_minutes", 9))))
+    return alarms
+
+def upcoming(alarms, now=None):
+    now = now or time.time()
+    today = datetime.datetime.fromtimestamp(now).replace(second=0, microsecond=0)
+    times = set()
+    for hour, minute, snooze in alarms:
+        for day in (-1, 0, 1):
+            base = (today + datetime.timedelta(days=day)).replace(hour=hour % 24, minute=minute % 60)
+            for k in range(SNOOZES + 1):
+                t = (base + datetime.timedelta(minutes=k * snooze)).timestamp()
+                times.add(t)
+    return sorted(times)
+
+def main(mode):
+    now = time.time()
+    times = upcoming(read_alarms(), now)
+    if mode == "show":
+        for t in [t for t in times if t > now][:8]:
+            print(time.strftime("%a %H:%M", time.localtime(t)))
+        return
+    if mode == "pre":
+        # the clock chip has one alarm: take whatever comes first
+        wake = [(t - LEAD, "alarm") for t in times if t - LEAD > now + 5][:1]
+        try:
+            with open(EVERY) as f:
+                wake.append((now + max(60, int(f.read())), "messengers"))
+        except (OSError, ValueError):
+            pass
+        if wake:
+            t, why = min(wake)
+            subprocess.run(["rtcwake", "-m", "no", "-t", str(int(t))], capture_output=True)
+            print("grus-alarm-wake: RTC wake set for %s (%s)" % (time.strftime("%a %H:%M:%S", time.localtime(t)), why))
+        return
+    if mode == "post":
+        due = [t for t in times if -LEAD - 15 <= now - t <= 30]
+        if due:
+            open(FLAG, "w").close()
+            subprocess.run(["systemd-run", "--quiet", "--on-active=%d" % AWAKE, "rm", "-f", FLAG], capture_output=True)
+            print("grus-alarm-wake: alarm due, staying awake %d s" % AWAKE)
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else "show")

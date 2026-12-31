@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Read what GNOME apps need at their start into memory (quicker first start of each app)
+After=greetd.service display-manager.service grus-touch-css.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/grus-warm
+Nice=19
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Names the program on a processor core that stopped answering (reports in /var/log/grus-blackbox)
+
+[Service]
+ExecStart=/usr/libexec/grus-blackbox
+Restart=on-failure
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

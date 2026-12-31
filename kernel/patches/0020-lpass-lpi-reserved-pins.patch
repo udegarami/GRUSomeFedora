@@ -1,0 +1,27 @@
+Subject: pinctrl: qcom: lpass-lpi: never touch reserved pins
+
+Reading one of them stalls the CPU for seconds while the audio processor is off.
+
+--- a/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
++++ b/drivers/pinctrl/qcom/pinctrl-lpass-lpi.c
+@@ -185,6 +185,9 @@
+ 	int pull;
+ 	int ret;
+ 
++	if (!gpiochip_line_is_valid(&state->chip, pin))
++		return -EINVAL;
++
+ 	ret = lpi_gpio_read(state, pin, LPI_GPIO_CFG_REG, &ctl_reg);
+ 	if (ret)
+ 		return ret;
+@@ -432,6 +435,10 @@
+ 		"pull up"
+ 	};
+ 
++	/* Reading a reserved pin stalls the CPU for seconds if the DSP is off. */
++	if (!gpiochip_line_is_valid(chip, offset))
++		return;
++
+ 	pctldev = pctldev ? : state->ctrl;
+ 	pindesc = pctldev->desc->pins[offset];
+ 	if (lpi_gpio_read(state, offset, LPI_GPIO_CFG_REG, &ctl_reg))

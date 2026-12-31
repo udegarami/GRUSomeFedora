@@ -1,0 +1,163 @@
+--- a/src/cad-pulse.c
++++ b/src/cad-pulse.c
+@@ -51,6 +51,7 @@
+     GHashTable *source_ports;
+ 
+     CallAudioMode audio_mode;
++    CallAudioMode requested_mode;
+     CallAudioSpeakerState speaker_state;
+     CallAudioMicState mic_state;
+ };
+@@ -157,7 +158,7 @@
+         return;
+     if (info->monitor_of_sink != PA_INVALID_INDEX)
+         return;
+-    if (info->card != self->card_id || self->source_id != -1)
++    if (self->card_id < 0 || info->card != (guint32)self->card_id || self->source_id != -1)
+         return;
+ 
+     self->source_id = info->index;
+@@ -305,7 +306,7 @@
+     prop = pa_proplist_gets(info->proplist, PA_PROP_DEVICE_CLASS);
+     if (prop && g_strcmp0(prop, SINK_CLASS) != 0)
+         return;
+-    if (info->card != self->card_id || self->sink_id != -1)
++    if (self->card_id < 0 || info->card != (guint32)self->card_id || self->sink_id != -1)
+         return;
+ 
+     self->sink_id = info->index;
+@@ -383,7 +384,7 @@
+ 
+         switch (self->audio_mode) {
+         case CALL_AUDIO_MODE_CALL:
+-            if (g_strcmp0(info->active_port->name, self->speaker_port) == 0) {
++            if (info->active_port && g_strcmp0(info->active_port->name, self->speaker_port) == 0) {
+                 self->speaker_state = CALL_AUDIO_SPEAKER_ON;
+                 g_object_set(self->manager, "speaker-state", self->speaker_state, NULL);
+                 /*
+@@ -406,7 +407,7 @@
+              * Note: this code path is only used when the card doesn't have a
+              * voice profile, otherwise things are easier to deal with.
+              */
+-            if (g_strcmp0(info->active_port->name, self->earpiece_port) == 0) {
++            if (info->active_port && g_strcmp0(info->active_port->name, self->earpiece_port) == 0) {
+                 self->audio_mode = CALL_AUDIO_MODE_CALL;
+                 g_object_set(self->manager, "audio-mode", self->audio_mode, NULL);
+                 /*
+@@ -778,6 +779,7 @@
+ {
+     self->manager = G_OBJECT(cad_manager_get_default());
+     self->audio_mode = CALL_AUDIO_MODE_UNKNOWN;
++    self->requested_mode = CALL_AUDIO_MODE_UNKNOWN;
+     self->speaker_state = CALL_AUDIO_SPEAKER_UNKNOWN;
+     self->mic_state = CALL_AUDIO_MIC_UNKNOWN;
+ }
+@@ -912,6 +914,66 @@
+     }
+ }
+ 
++static void set_speaker_profile(pa_context *ctx, const pa_card_info *info, int eol, void *data)
++{
++    CadPulseOperation *operation = data;
++    pa_card_profile_info2 *profile;
++    const char *target_profile = NULL;
++    guint target_priority = 0;
++    pa_operation *op = NULL;
++    gboolean want_speaker = !!operation->value;
++
++    if (eol != 0)
++        return;
++
++    if (!info) {
++        g_critical("PA returned no card info (eol=%d)", eol);
++        return;
++    }
++
++    if (info->index != operation->pulse->card_id)
++        return;
++
++    profile = info->active_profile2;
++
++    /*
++     * Outside of a call the highest priority profile is the right one, and
++     * switching away from the speaker would send music to the earpiece. The
++     * same holds while a switch back to the default mode is under way: it
++     * asks for "speaker off" too, and its own profile change must win.
++     */
++    if (profile && g_str_has_prefix(profile->name, SND_USE_CASE_VERB_VOICECALL) &&
++        operation->pulse->requested_mode != CALL_AUDIO_MODE_DEFAULT) {
++        for (guint i = 0; i < info->n_profiles; i++) {
++            pa_card_profile_info2 *p = info->profiles2[i];
++            gboolean has_speaker = strstr(p->name, SND_USE_CASE_DEV_SPEAKER) != NULL;
++
++            if (!p->available || has_speaker != want_speaker ||
++                !g_str_has_prefix(p->name, SND_USE_CASE_VERB_VOICECALL))
++                continue;
++            if (!target_profile || p->priority > target_priority) {
++                target_profile = p->name;
++                target_priority = p->priority;
++            }
++        }
++
++        if (target_profile && g_strcmp0(target_profile, profile->name) != 0) {
++            g_debug("speaker %s: switching to profile '%s'",
++                    want_speaker ? "on" : "off", target_profile);
++            op = pa_context_set_card_profile_by_index(ctx, operation->pulse->card_id,
++                                                      target_profile,
++                                                      operation_complete_cb, operation);
++        }
++    }
++
++    if (op) {
++        pa_operation_unref(op);
++    } else {
++        g_debug("%s: nothing to be done", __func__);
++        operation_complete_cb(ctx, 1, operation);
++    }
++}
++
+ static void set_output_port(pa_context *ctx, const pa_sink_info *info, int eol, void *data)
+ {
+     CadPulseOperation *operation = data;
+@@ -929,6 +991,20 @@
+     if (info->card != operation->pulse->card_id || info->index != operation->pulse->sink_id)
+         return;
+ 
++    /*
++     * Sound servers that give every UCM device a sink of its own (PipeWire,
++     * PulseAudio 17) have no speaker port next to the earpiece port: there
++     * the loudspeaker is another profile of the card.
++     */
++    if (operation->op && operation->op->type == CAD_OPERATION_ENABLE_SPEAKER &&
++        operation->pulse->has_voice_profile && info->n_ports < 2) {
++        op = pa_context_get_card_info_by_index(ctx, operation->pulse->card_id,
++                                               set_speaker_profile, operation);
++        if (op)
++            pa_operation_unref(op);
++        return;
++    }
++
+     if (operation->op && operation->op->type == CAD_OPERATION_SELECT_MODE) {
+         /*
+          * When switching to voice call mode, we want to switch to any port
+@@ -954,9 +1030,10 @@
+             target_port = get_available_sink_port(info, operation->pulse->speaker_port);
+     }
+ 
+-    g_debug("active port is '%s', target port is '%s'", info->active_port->name, target_port);
++    g_debug("active port is '%s', target port is '%s'",
++            info->active_port ? info->active_port->name : "(none)", target_port);
+ 
+-    if (target_port && g_strcmp0(info->active_port->name, target_port) != 0) {
++    if (target_port && info->active_port && g_strcmp0(info->active_port->name, target_port) != 0) {
+         g_debug("switching to target port '%s'", target_port);
+         op = pa_context_set_sink_port_by_index(ctx, operation->pulse->sink_id,
+                                                target_port,
+@@ -995,6 +1072,7 @@
+     operation->pulse = cad_pulse_get_default();
+     operation->op = cad_op;
+     operation->value = mode;
++    operation->pulse->requested_mode = mode;
+ 
+     if (mode != CALL_AUDIO_MODE_CALL) {
+         /*

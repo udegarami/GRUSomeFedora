@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Settings files for the sensor part of the audio processor
+Documentation=https://github.com/linux-msm/hexagonrpc
+# Without this helper the sensor part gives up after 40 seconds and restarts the whole
+# audio processor, sound included. The helper only reads files.
+BindsTo=dev-fastrpc\x2dadsp\x2dsecure.device
+After=dev-fastrpc\x2dadsp\x2dsecure.device
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/hexagonrpcd -f /dev/fastrpc-adsp-secure -d adsp -s -R /usr/share/qcom/sdm710/Xiaomi/grus
+User=fastrpc
+Group=fastrpc
+Restart=always
+RestartSec=1
+StandardOutput=null
+LogRateLimitIntervalSec=30
+LogRateLimitBurst=20
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes

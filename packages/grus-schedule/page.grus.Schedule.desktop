@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+[Desktop Entry]
+Type=Application
+Name=By the Clock
+Name[de]=Nach der Uhr
+Comment=Light and dark style, quiet time and notifications at set times
+Exec=grus-schedule-settings
+Icon=page.grus.Schedule
+Categories=Settings;GNOME;GTK;X-Phone-Settings;
+X-Purism-FormFactor=Workstation;Mobile;

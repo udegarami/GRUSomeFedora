@@ -1,0 +1,83 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""Unlocking at home: the switch and the choice of home Wi-Fi networks for grus-home-unlock (a small libadwaita window)"""
+import importlib.machinery, importlib.util, os, subprocess, sys
+import gi
+gi.require_version('Gtk', '4.0'); gi.require_version('Adw', '1')
+from gi.repository import Adw, Gio, GLib, Gtk
+
+TOOL = os.environ.get('GRUS_HOME_UNLOCK_TOOL', '/usr/libexec/grus-home-unlock')
+loader = importlib.machinery.SourceFileLoader('grus_home_unlock', TOOL); tool = importlib.util.module_from_spec(importlib.util.spec_from_loader('grus_home_unlock', loader)); loader.exec_module(tool)
+CONF, STATE = tool.paths()
+NM = 'org.freedesktop.NetworkManager'; PROPS = 'org.freedesktop.DBus.Properties'
+
+
+def networks():
+    """Saved Wi-Fi networks that have a password: [(uuid, name, connected now)], connected first, then by name"""
+    fake = os.environ.get('GRUS_HOME_UNLOCK_TEST_NETWORKS')  # for pictures: "Name,Name", the first one connected
+    if fake: return [('test-%d' % i, n, i == 0) for i, n in enumerate(fake.split(','))]
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+    def call(path, iface, method, args=None): return bus.call_sync(NM, path, iface, method, args, None, Gio.DBusCallFlags.NONE, 3000, None).unpack()
+    active = set()
+    for path in call('/org/freedesktop/NetworkManager', PROPS, 'Get', GLib.Variant('(ss)', (NM, 'ActiveConnections')))[0]:
+        try: active.add(call(path, PROPS, 'Get', GLib.Variant('(ss)', (NM + '.Connection.Active', 'Uuid')))[0])
+        except GLib.Error: pass
+    found = []
+    for path in call('/org/freedesktop/NetworkManager/Settings', NM + '.Settings', 'ListConnections')[0]:
+        try: s = call(path, NM + '.Settings.Connection', 'GetSettings')[0]
+        except GLib.Error: continue
+        c = s.get('connection', {})
+        if c.get('type') != '802-11-wireless' or s.get('802-11-wireless-security', {}).get('key-mgmt') not in tool.SECURE: continue
+        name = bytes(s.get('802-11-wireless', {}).get('ssid', [])).decode('utf-8', 'replace') or c.get('id', '?')
+        found.append((c.get('uuid', ''), name, c.get('uuid') in active))
+    return sorted(found, key=lambda n: (not n[2], n[1].lower()))
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title='Unlocking at Home', default_width=360, default_height=640)
+        self.config = tool.load(CONF); self.chosen = set(self.config['home'].get('networks', '').split()); self.checks = {}
+        self.toasts = Adw.ToastOverlay(); view = Adw.ToolbarView(); view.add_top_bar(Adw.HeaderBar()); view.set_content(self.toasts); self.set_content(view)
+        page = Adw.PreferencesPage(); self.toasts.set_child(page)
+        group = Adw.PreferencesGroup(description='At home the lock screen opens with a swipe, without the code. The code is still asked after a restart, '
+                                     'away from your home Wi-Fi, and at least every %d hours.' % tool.HOURS); page.add(group)
+        self.on = Adw.SwitchRow(title='No code at home', active=self.config['home'].getboolean('on', fallback=False)); self.on.connect('notify::active', self.changed); group.add(self.on)
+        self.now = Adw.ActionRow(title='Right now', subtitle_selectable=False); self.now.add_css_class('property'); group.add(self.now)
+        self.home = Adw.PreferencesGroup(title='Home Wi-Fi', description='Saved networks that have a password. An open network cannot be chosen: anyone could set one up under the same name.'); page.add(self.home)
+        try: found = networks()
+        except GLib.Error as e: found = []; self.toasts.add_toast(Adw.Toast(title='The networks could not be read: %s' % e.message))
+        for uuid, name, connected in found:
+            check = Gtk.CheckButton(active=uuid in self.chosen, valign=Gtk.Align.CENTER); check.connect('toggled', self.changed)
+            row = Adw.ActionRow(title=GLib.markup_escape_text(name), subtitle='Connected now' if connected else '', activatable_widget=check); row.add_prefix(check); self.home.add(row); self.checks[uuid] = check
+        if not found: self.home.add(Adw.ActionRow(title='No saved Wi-Fi network with a password'))
+        group = Adw.PreferencesGroup(description='Mind: with this on, whoever holds the phone inside your home can open it.'); page.add(group)
+        self.watch = Gio.File.new_for_path(STATE).monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, None); self.watch.connect('changed', lambda *_: self.tell()); self.sense(); self.tell()
+
+    def sense(self): self.home.set_sensitive(self.on.get_active())
+
+    def tell(self):
+        reason = ''
+        try:
+            for line in open(STATE):
+                if line.startswith('reason='): reason = line[7:].strip()
+        except OSError: pass
+        if not self.on.get_active(): text = 'The code is always asked'
+        elif reason == 'at home': text = 'At home: no code'
+        elif reason: text = 'Code needed: %s' % reason
+        else: text = 'Code needed'
+        self.now.set_subtitle(text)
+
+    def changed(self, *_):
+        self.sense(); on = self.on.get_active(); was = self.config['home'].getboolean('on', fallback=False)
+        self.config['home']['on'] = 'true' if on else 'false'; self.config['home']['networks'] = ' '.join(u for u, c in self.checks.items() if c.get_active())
+        try:
+            tool.save(CONF, self.config)
+            if on: subprocess.run(['systemctl', '--user', 'start', 'grus-home-unlock.service'], timeout=10, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError) as e: self.toasts.add_toast(Adw.Toast(title='That failed: %s' % e)); return
+        if on and not was: self.toasts.add_toast(Adw.Toast(title='Starts after the next unlock with your code', timeout=4))
+        GLib.timeout_add(400, lambda: self.tell() and False)
+
+
+app = Adw.Application(application_id='page.grus.HomeUnlock')
+app.connect('activate', lambda a: (a.get_active_window() or Window(a)).present())
+sys.exit(app.run(sys.argv))

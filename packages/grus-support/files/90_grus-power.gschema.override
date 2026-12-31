@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Only grus-autosleep decides when the phone sleeps (it knows about calls, sound, charger, SSH).
+[org.gnome.settings-daemon.plugins.power]
+sleep-inactive-ac-type='nothing'
+sleep-inactive-battery-type='nothing'
