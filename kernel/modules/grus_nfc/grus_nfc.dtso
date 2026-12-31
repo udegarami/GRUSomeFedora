@@ -13,7 +13,9 @@
 				pins = "gpio44";
 				function = "gpio";
 				drive-strength = <2>;
-				bias-pull-up;
+				/* Not Xiaomi's pull-up: with that the line rises when the chip is switched off, the driver
+				 * (nxp-nci) takes it for a message, notes a hardware fault and can't switch the chip on again. */
+				bias-pull-down;
 			};
 			grus_nfc_en: grus-nfc-enable-state {
 				pins = "gpio12", "gpio43";

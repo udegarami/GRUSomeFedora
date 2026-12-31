@@ -49,7 +49,9 @@ Loudspeaker with a Cirrus CS35L41 amplifier, earpiece and two microphones on the
   `grus-gps-assist` fetches it from the server the modem names, after start-up and every six hours.
 * NFC: an NXP chip on I2C bus 3 of the SoC (address 0x28; interrupt GPIO 44, enable GPIO 12, firmware GPIO 43, clock request on GPIO 4 of the
   PM660). The mainline driver `nxp-nci_i2c` runs it. The device tree of the boot image doesn't describe it yet, so the module `grus_nfc`
-  adds the description to the running kernel (an overlay, as `grus_flash` and `grus_venus` do). On top sit `neard` and `grus-nfc`.
+  adds the description to the running kernel (an overlay, as `grus_flash` and `grus_venus` do). On top sit `neard` and `grus-nfc`. The
+  interrupt pin needs a pull-down, not Xiaomi's pull-up: with the pull-up the line rises when the chip is switched off, and `nxp-nci_i2c`
+  takes that for a message from a chip that is off, notes a hardware fault and can't switch the chip on again.
 
 ## Sensors
 

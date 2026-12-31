@@ -7,7 +7,7 @@ opens only when you tap "Open", never by itself. While the phone is locked or it
 that saves the battery, and nobody can make a locked phone open something by holding a tag to it.
 grus-nfc             the service (per user, started with the session)
 grus-nfc status      what the reader does right now"""
-import sys, gi
+import sys, time, gi
 gi.require_version('Gio', '2.0')
 from gi.repository import Gio, GLib
 NEARD, ADAPTER, TAG, RECORD, PROPS = 'org.neard', 'org.neard.Adapter', 'org.neard.Tag', 'org.neard.Record', 'org.freedesktop.DBus.Properties'
@@ -17,7 +17,7 @@ ICON = 'page.grus.Nfc-symbolic'
 class Nfc:
     def __init__(self):
         self.system = Gio.bus_get_sync(Gio.BusType.SYSTEM); self.session = Gio.bus_get_sync(Gio.BusType.SESSION)
-        self.locked = True; self.note_id = 0; self.uri = None; self.shown = set(); self.pending = {}
+        self.locked = True; self.note_id = 0; self.uri = None; self.shown = set(); self.pending = {}; self.fails = 0; self.wait_until = 0
         self.om = Gio.DBusObjectManagerClient.new_for_bus_sync(Gio.BusType.SYSTEM, Gio.DBusObjectManagerClientFlags.NONE, NEARD, '/', None, None, None)
         self.om.connect('object-added', self.on_added); self.om.connect('object-removed', self.on_removed); self.om.connect('notify::name-owner', lambda *a: self.apply())
         self.session.signal_subscribe('org.gnome.ScreenSaver', 'org.gnome.ScreenSaver', 'ActiveChanged', '/org/gnome/ScreenSaver', None, Gio.DBusSignalFlags.NONE, lambda c, s, p, i, n, v: self.set_locked(v.unpack()[0]))
@@ -37,10 +37,13 @@ class Nfc:
             if 'Already' not in e.message and 'In progress' not in e.message and 'No such' not in e.message: print(f'{method}: {e.message}', file=sys.stderr)
             return False
     def power(self, path, on):
-        try: self.system.call_sync(NEARD, path, PROPS, 'Set', GLib.Variant('(ssv)', (ADAPTER, 'Powered', GLib.Variant('b', on))), None, Gio.DBusCallFlags.NONE, 8000, None)
-        except GLib.Error as e: print(f'power {"on" if on else "off"}: {e.message}', file=sys.stderr)
+        try: self.system.call_sync(NEARD, path, PROPS, 'Set', GLib.Variant('(ssv)', (ADAPTER, 'Powered', GLib.Variant('b', on))), None, Gio.DBusCallFlags.NONE, 8000, None); self.fails = 0; return True
+        except GLib.Error as e:
+            print(f'power {"on" if on else "off"}: {e.message}', file=sys.stderr); self.fails += 1
+            if self.fails >= 3: self.wait_until = time.monotonic() + 300        # a dead reader must not keep the phone busy
+            return False
 
-    def set_locked(self, locked): self.locked = bool(locked); self.apply()
+    def set_locked(self, locked): self.locked = bool(locked); self.fails = self.wait_until = 0; self.apply()
     def apply(self):
         for a in self.adapters():
             powered, polling = self.get(a, 'Powered'), self.get(a, 'Polling')
@@ -48,7 +51,7 @@ class Nfc:
                 if polling: self.call(a, 'StopPollLoop')
                 if powered: self.power(a, False)
             else:
-                if not powered: self.power(a, True)
+                if not powered and (time.monotonic() < self.wait_until or not self.power(a, True)): continue
                 if not polling and not self.tags(): self.call(a, 'StartPollLoop', GLib.Variant('(s)', ('Initiator',)))
         return True
 

@@ -80,6 +80,9 @@ which talks to Bitwarden through `rbw`).
 
 Power + Volume Down takes a screenshot.
 
+Holding the power key opens a menu with Power Off, Restart, Screenshot and Emergency (`power-menu-manager.c`, `power-menu.ui`). Restart takes
+the place of Phosh's Lock button, since a short press of the key locks already. It asks first and, like Power Off, works only while unlocked.
+
 ## One settings app (packages `gnome-control-center`, `phosh-mobile-settings`, `phosh`)
 
 **Why:** a phone has one Settings app. Stock Phosh has two: GNOME Settings, and Mobile Settings for everything about the shell.
