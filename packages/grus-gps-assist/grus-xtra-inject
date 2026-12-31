@@ -1,0 +1,64 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""Mi 9 SE: hand a file of predicted satellite orbits ("XTRA") to the receiver in the modem, part by part, over QMI.
+ModemManager can do this too (mmcli --location-inject-assistance-data), but gives up after 10 seconds without saying what
+the modem answered. grus-xtra-inject FILE [info]   ("info": only ask the modem what it accepts)"""
+import sys, gi
+gi.require_version('Qmi', '1.0'); gi.require_version('Qrtr', '1.0')
+from gi.repository import Qmi, Qrtr, GLib
+PART, WAIT = 1024, 60
+loop = GLib.MainLoop(); state = {'rc': 1}
+def stop(msg, rc=1):
+    print(msg, file=sys.stderr if rc else sys.stdout); state['rc'] = rc
+    c = state.get('client')
+    if c: state['device'].release_client(c, Qmi.DeviceReleaseClientFlags.RELEASE_CID, 3, None, lambda d, r: loop.quit())
+    else: loop.quit()
+    return False
+def timeout(what): state['timer'] = GLib.timeout_add_seconds(WAIT, lambda: stop(f'no answer from the modem to: {what}'))
+def answered():
+    if state.get('timer'): GLib.source_remove(state['timer']); state['timer'] = 0
+
+def on_bus(_, res):
+    bus = Qrtr.Bus.new_finish(res); node = bus.peek_node(0)
+    if node is None: return stop('no modem on the QRTR bus')
+    Qmi.Device.new_from_node(node, None, on_device)
+def on_device(_, res):
+    state['device'] = d = Qmi.Device.new_from_node_finish(res)
+    d.open(Qmi.DeviceOpenFlags.AUTO | Qmi.DeviceOpenFlags.EXPECT_INDICATIONS, 15, None, on_open)
+def on_open(d, res):
+    d.open_finish(res); d.allocate_client(Qmi.Service.LOC, Qmi.CID_NONE, 15, None, on_client)
+def on_client(d, res):
+    state['client'] = c = d.allocate_client_finish(res)
+    c.connect('get-predicted-orbits-data-source', on_source); c.connect('inject-xtra-data', on_xtra); c.connect('inject-predicted-orbits-data', on_orbits)
+    timeout('which orbit files do you take'); c.get_predicted_orbits_data_source(None, 10, None, lambda c, r: check(c.get_predicted_orbits_data_source_finish(r), 'asking for the source'))
+def check(out, what):
+    try: out.get_result()
+    except GLib.Error as e: answered(); stop(f'{what}: the modem refuses: {e.message}')
+def on_source(c, out):
+    answered()
+    try: st = out.get_indication_status()
+    except GLib.Error as e: st = e.message
+    try: sizes = out.get_allowed_sizes()
+    except GLib.Error: sizes = None
+    print(f'source: status {getattr(st, "value_nick", st)}, allowed sizes (file, part) {sizes}')
+    if len(sys.argv) > 2 and sys.argv[2] == 'info': return stop('done', 0)
+    state['data'] = open(sys.argv[1], 'rb').read(); state['n'] = -(-len(state['data']) // PART); state['i'] = 0; state['how'] = 'xtra'; send()
+def send():
+    i, n, data = state['i'], state['n'], state['data']; part = data[i * PART:(i + 1) * PART]; c = state['client']
+    if state['how'] == 'xtra':
+        m = Qmi.MessageLocInjectXtraDataInput.new(); m.set_total_size(len(data)); m.set_total_parts(n); m.set_part_number(i + 1); m.set_part_data(list(part))
+        timeout(f'part {i + 1} of {n} (xtra)'); c.inject_xtra_data(m, 10, None, lambda c, r: check(c.inject_xtra_data_finish(r), f'part {i + 1}'))
+    else:
+        m = Qmi.MessageLocInjectPredictedOrbitsDataInput.new(); m.set_total_size(len(data)); m.set_total_parts(n); m.set_part_number(i + 1); m.set_part_data(list(part)); m.set_format_type(Qmi.LocPredictedOrbitsDataFormat.XTRA)
+        timeout(f'part {i + 1} of {n} (predicted orbits)'); c.inject_predicted_orbits_data(m, 10, None, lambda c, r: check(c.inject_predicted_orbits_data_finish(r), f'part {i + 1}'))
+def part_done(out):
+    answered()
+    try: st = out.get_indication_status()
+    except GLib.Error as e: return stop(f'part {state["i"] + 1}: {e.message}')
+    if st != Qmi.LocIndicationStatus.SUCCESS: return stop(f'part {state["i"] + 1}: the modem says {st.value_nick}')
+    state['i'] += 1
+    if state['i'] == state['n']: return stop(f'orbit data given to the receiver ({len(state["data"])} bytes in {state["n"]} parts, as {state["how"]})', 0)
+    send()
+def on_xtra(c, out): part_done(out)
+def on_orbits(c, out): part_done(out)
+Qrtr.Bus.new(3000, None, on_bus); loop.run(); sys.exit(state['rc'])

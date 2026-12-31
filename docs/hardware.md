@@ -44,6 +44,12 @@ Loudspeaker with a Cirrus CS35L41 amplifier, earpiece and two microphones on the
 * PipeWire 1.6 makes a separate output of every UCM device, so loudspeaker and earpiece are two profiles of the card. Fedora's `callaudiod` can only
   switch ports; ours switches profiles.
 * The satellite receiver sends only `$PQWM1` until it is told which NMEA messages to send, see `grus-gps-setup`.
+* A first position needs the predicted orbits ("XTRA" file) that Android downloads. ModemManager 1.24 can load such a file
+  (`mmcli --location-inject-assistance-data`), but gives up on this modem; `grus-xtra-inject` hands it over in parts through libqmi, and
+  `grus-gps-assist` fetches it from the server the modem names, after start-up and every six hours.
+* NFC: an NXP chip on I2C bus 3 of the SoC (address 0x28; interrupt GPIO 44, enable GPIO 12, firmware GPIO 43, clock request on GPIO 4 of the
+  PM660). The mainline driver `nxp-nci_i2c` runs it. The device tree of the boot image doesn't describe it yet, so the module `grus_nfc`
+  adds the description to the running kernel (an overlay, as `grus_flash` and `grus_venus` do). On top sit `neard` and `grus-nfc`.
 
 ## Sensors
 

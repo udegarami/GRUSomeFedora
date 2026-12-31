@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Mi 9 SE: give the satellite receiver the predicted orbits ("XTRA" file, valid for some days), so that a first position
+# takes well under a minute instead of many minutes. The file comes from the chip maker's public server, the one the modem
+# itself names; the request carries nothing about the phone but its internet address. Run by a timer, as root.
+# grus-gps-assist [force]
+D=/var/lib/grus-gps; F=$D/xtra.bin; mkdir -p $D
+[ "$1" = force ] || [ -z "$(find $F -mmin -1200 2>/dev/null)" ] || { echo "orbit data is younger than 20 hours"; exit 0; }
+M=$(mmcli -L 2>/dev/null | sed -n 's#.*/Modem/\([0-9]*\).*#\1#p' | head -n 1); [ -n "$M" ] || { echo "no modem"; exit 0; }
+# the modem names the servers it wants; fall back to the well-known ones
+U=$(mmcli -m $M --location-status 2>/dev/null | grep -o 'https\?://[^ ]*' | head -n 3)
+[ -n "$U" ] || U="https://xtrapath1.izatcloud.net/xtra3grc.bin https://xtrapath2.izatcloud.net/xtra3grc.bin https://xtrapath3.izatcloud.net/xtra3grc.bin"
+for u in $U; do
+	curl -fsS --max-time 40 -A grus-gps-assist -o $F.new "$u" 2>/dev/null || continue
+	s=$(stat -c %s $F.new); [ "$s" -gt 10000 ] && [ "$s" -lt 400000 ] || { echo "odd size $s from $u" >&2; continue; }
+	# not "mmcli --location-inject-assistance-data": ModemManager 1.24 gives up on this modem ("Failed to receive indication")
+	if /usr/libexec/grus-xtra-inject $F.new; then mv $F.new $F; exit 0; fi
+	rm -f $F.new; exit 1
+done
+rm -f $F.new; echo "no orbit file to be had (no network?), next try with the timer"; exit 0

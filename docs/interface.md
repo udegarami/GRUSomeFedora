@@ -34,6 +34,10 @@ wallpaper, a clock and widgets, and the apps one swipe away.
 
 * Sheets, the app list, turning the screen and the back gesture are animated in phoc; Phosh paints each picture once.
 * A swipe up on the home page drags the app list. While the page is being arranged the shell withdraws that, so widgets can be dragged upwards.
+* Windows that don't fit the screen are shrunk until they do (the setting `sm.puri.phoc scale-to-fit`, on for all apps). Stock phoc asks a
+  shrunk, maximized window for the free area divided by its scale; an app that takes that size then keeps the scale for ever, for example
+  after the screen was turned and turned back. Here the scale of a maximized window comes from the smallest size the app says it can take
+  (`view.c`, `view_scale_by_min_size`).
 
 ## Lock screen and SIM PIN (package `phosh`)
 

@@ -19,13 +19,14 @@ was made in the last week of December 2026 and has been used on **one** phone.
 | Sound: loudspeaker, earpiece, microphone, Bluetooth | yes; the microphone is weak in calls |
 | Motion, light, compass | yes |
 | Proximity | no: the hardware has none, Android uses ultrasound |
-| GPS | receiver runs, no fix confirmed under open sky |
+| GPS | yes; predicted orbits are loaded by a timer, a first fix took 40 seconds |
 | All four cameras, photo and video with autofocus | yes, see [docs/cameras.md](docs/cameras.md) |
 | Hardware video encoder and decoder | yes, in programs that use GStreamer or V4L2 |
 | Sleep, woken by calls and messengers | yes; the chip doesn't reach its deepest state yet, waking for alarms is untested |
 | Files over USB (MTP), only while the phone is unlocked | yes |
 | Charging | yes, with the limits of Xiaomi's battery; no fast charging |
-| Fingerprint sensor, NFC, headphones over USB-C | no |
+| NFC | the reader finds tags and shows a link or text they carry; no payment, hardly tested |
+| Fingerprint sensor, headphones over USB-C | no |
 
 Data on the phone is **not encrypted**, and SELinux is off.
 

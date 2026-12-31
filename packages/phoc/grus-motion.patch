@@ -5334,7 +5334,97 @@
  #include "seat.h"
  #include "server.h"
  #include "subsurface.h"
-@@ -1428,6 +1429,7 @@
+@@ -833,6 +834,10 @@
+ }
+ 
+ 
++static gboolean view_scale_to_fit_wanted (PhocView *self);
++static float    view_scale_by_min_size (PhocView *self, PhocOutput *output);
++
++
+ static void
+ view_arrange_maximized (PhocView *self, PhocOutput *output)
+ {
+@@ -842,6 +847,19 @@
+   g_assert (PHOC_IS_VIEW (self));
+   priv = phoc_view_get_instance_private (self);
+ 
++  /* The free area may have changed (the output was turned, the keyboard came): ask for the size
++     that goes with the scale the view needs there, not with the one it had */
++  if (view_scale_to_fit_wanted (self)) {
++    float scale = view_scale_by_min_size (self, output ?: phoc_view_get_output (self));
++
++    if (scale >= 0.0f && scale != priv->scale) {
++      g_debug ("View %p: scale %f -> %f by its smallest size", self, priv->scale, scale);
++      phoc_view_damage_whole (self);
++      priv->scale = scale;
++      phoc_view_damage_whole (self);
++    }
++  }
++
+   if (!phoc_view_get_maximized_box (self, output, &box))
+     return;
+ 
+@@ -1348,6 +1366,48 @@
+   return id;
+ }
+ 
++static gboolean
++view_scale_to_fit_wanted (PhocView *self)
++{
++  PhocDesktop *desktop = phoc_server_get_desktop (phoc_server_get_default ());
++  PhocViewPrivate *priv = phoc_view_get_instance_private (self);
++
++  return PHOC_VIEW_GET_CLASS (self)->want_scaling (self) &&
++    (priv->scale_to_fit || phoc_desktop_get_scale_to_fit (desktop));
++}
++
++
++/*
++ * The scale a maximized view needs on an output's free area, going by the smallest size the view
++ * says it can take; -1 if it doesn't say or isn't maximized.
++ *
++ * A maximized view is asked for the free area divided by its scale. A view that takes the size it
++ * is asked for would therefore keep a scale for ever once it had one (an app that is too tall for
++ * the turned screen stayed small after the screen was turned back): its size can't tell whether it
++ * still needs the scale. What it says about its smallest size can.
++ */
++static float
++view_scale_by_min_size (PhocView *self, PhocOutput *output)
++{
++  PhocViewClass *view_class = PHOC_VIEW_GET_CLASS (self);
++  int min_width = 0, min_height = 0;
++  float scale = 1.0f;
++
++  if (output == NULL || !phoc_view_is_maximized (self) || phoc_view_is_fullscreen (self))
++    return -1.0f;
++
++  if (view_class->get_min_size == NULL || !view_class->get_min_size (self, &min_width, &min_height))
++    return -1.0f;
++
++  if (min_width > output->usable_area.width)
++    scale = output->usable_area.width / (float)min_width;
++  if (min_height > output->usable_area.height)
++    scale = MIN (scale, output->usable_area.height / (float)min_height);
++
++  return MAX (scale, 0.5f);
++}
++
++
+ static void
+ view_update_scale (PhocView *self)
+ {
+@@ -1379,6 +1439,9 @@
+ 
+     if (priv->scale > 1.0f || phoc_view_is_fullscreen (self))
+       priv->scale = 1.0f;
++
++    if (view_scale_by_min_size (self, output) >= 0.0f)
++      priv->scale = view_scale_by_min_size (self, output);
+   } else {
+     priv->scale = 1.0;
+   }
+@@ -1428,6 +1491,7 @@
  
    phoc_desktop_insert_view (desktop, self);
    phoc_view_damage_whole (self);
@@ -5342,7 +5432,7 @@
    phoc_input_update_cursor_focus (input);
    priv->pid = PHOC_VIEW_GET_CLASS (self)->get_pid (self);
  
-@@ -1438,6 +1440,7 @@
+@@ -1438,6 +1502,7 @@
                                self);
  
    if (phoc_desktop_get_enable_animations (desktop)
@@ -5350,7 +5440,7 @@
        && self->parent == NULL
        && !phoc_view_want_auto_maximize (self)) {
      g_autoptr (PhocTimedAnimation) fade_anim = NULL;
-@@ -1491,6 +1494,7 @@
+@@ -1491,6 +1556,7 @@
  
    bool was_visible = phoc_desktop_view_check_visibility (desktop, self);
  
@@ -5358,6 +5448,56 @@
    phoc_view_damage_whole (self);
  
    wl_list_remove (&priv->surface_new_subsurface.link);
+--- a/src/view.h
++++ b/src/view.h
+@@ -93,6 +93,8 @@
+  * @move_resize: This is called by `PhocView` to move and resize a view a the same time.
+  * @want_auto_maximize: This is called by `PhocView` to determine if a view should
+  *   be automatically maximized
++ * @get_min_size: The smallest size the view says it can take; %FALSE if it doesn't say.
++ *     The implementation is optional.
+  * @set_active: This is called by `PhocView` to make a view appear active.
+  * @set_fullscreen: This is called by `PhocView` to fullscreen a view
+  * @set_maximized: This is called by `PhocView` to maximize a view
+@@ -119,6 +121,7 @@
+   void (*resize)             (PhocView *self, uint32_t width, uint32_t height);
+   void (*move_resize)        (PhocView *self, double x, double y, uint32_t width, uint32_t height);
+   bool (*want_scaling)       (PhocView *self);
++  bool (*get_min_size)       (PhocView *self, int *width, int *height);
+   bool (*want_auto_maximize) (PhocView *self);
+   void (*set_active)         (PhocView *self, bool active);
+   void (*set_fullscreen)     (PhocView *self, bool fullscreen);
+--- a/src/xdg-toplevel.c
++++ b/src/xdg-toplevel.c
+@@ -232,6 +232,20 @@
+ }
+ 
+ static bool
++get_min_size (PhocView *view, int *width, int *height)
++{
++  struct wlr_xdg_toplevel_state *state = &PHOC_XDG_TOPLEVEL (view)->xdg_toplevel->current;
++
++  if (state->min_width <= 0 && state->min_height <= 0)
++    return false;
++
++  *width = state->min_width;
++  *height = state->min_height;
++  return true;
++}
++
++
++static bool
+ want_auto_maximize (PhocView *view)
+ {
+   struct wlr_xdg_toplevel *xdg_toplevel = PHOC_XDG_TOPLEVEL (view)->xdg_toplevel;
+@@ -755,6 +769,7 @@
+   view_class->move_resize = move_resize;
+   view_class->want_auto_maximize = want_auto_maximize;
+   view_class->want_scaling = want_scaling;
++  view_class->get_min_size = get_min_size;
+   view_class->set_active = set_active;
+   view_class->set_fullscreen = set_fullscreen;
+   view_class->set_maximized = set_maximized;
 --- a/tests/test-xdg-decoration.c
 +++ b/tests/test-xdg-decoration.c
 @@ -26,7 +26,9 @@

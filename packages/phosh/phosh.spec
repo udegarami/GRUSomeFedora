@@ -4,7 +4,7 @@
 
 Name:     phosh
 Version:  0.57.0
-Release:  16%{?dist}.grus
+Release:  31%{?dist}.grus
 Summary:  Graphical shell for mobile devices
 License:  GPL-3.0-or-later
 URL:      https://gitlab.gnome.org/World/Phosh/phosh
@@ -233,7 +233,7 @@ desktop-file-validate \
 %{_libdir}/pkgconfig/libphosh-0.45.pc
 
 %changelog
-* Sun Dec 27 2026 Mi 9 SE port <noreply@localhost> - 0.57.0-16.grus
+* Sun Dec 27 2026 Mi 9 SE port <noreply@localhost> - 0.57.0-31.grus
 - Home page that can be arranged, with widgets in several sizes and app icons, PIN pads, back from the edges, screenshot keys, settings panel, app list, only apps turn to the side
 
 * Thu Aug 20 2026 Sam Day <me@samcday.com> - 0.57.0-1

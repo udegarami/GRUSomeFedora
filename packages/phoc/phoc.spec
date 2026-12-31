@@ -3,7 +3,7 @@
 
 Name:     phoc
 Version:  0.57.0
-Release:  5%{?dist}.grus
+Release:  6%{?dist}.grus
 Summary:  Display compositor designed for phones
 
 License:  GPL-3.0-or-later
@@ -86,7 +86,7 @@ mv gvdb-%{gvdb_commit} subprojects/gvdb
 %{_mandir}/man5/phoc.ini.5.gz
 
 %changelog
-* Sun Dec 27 2026 Mi 9 SE port <noreply@localhost> - 0.57.0-5.grus
+* Sun Dec 27 2026 Mi 9 SE port <noreply@localhost> - 0.57.0-6.grus
 - Movement of windows, panels, the keyboard and the whole display, drawn by the graphics chip
 
 * Thu Aug 20 2026 Sam Day <me@samcday.com> - 0.57.0-2

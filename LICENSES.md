@@ -17,7 +17,7 @@ Every part keeps the licence of the project it belongs to. Files say so in their
 | `packages/gnome-control-center` (the patch) | GPL-2.0-or-later, like the project |
 | `packages/phosh-mobile-settings` (the patch) | GPL-3.0-or-later, like the project |
 | `packages/grus-keep` | GPL-3.0-or-later |
-| `packages/grus-schedule`, `grus-home-unlock`, `grus-file-picker`, `tools/` | MIT, except where a file names another licence |
+| `packages/grus-schedule`, `grus-home-unlock`, `grus-file-picker`, `grus-gps-assist`, `grus-nfc`, `tools/` | MIT, except where a file names another licence |
 | `packages/umtp-responder` | our files MIT; the program itself is GPL-3.0-or-later and not included |
 | `packages/newpipe-back/jni.h` | Apache-2.0, © The Android Open Source Project |
 | `packages/grus-back/*.xml` | the licences named in the files (Wayland protocol descriptions) |

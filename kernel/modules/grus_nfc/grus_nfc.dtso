@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Mi 9 SE: the NFC chip (NXP, spoken to with NCI) sits on I2C bus 3 at address 0x28, as in Xiaomi's device tree:
+ * interrupt on GPIO 44, enable on GPIO 12, firmware download on GPIO 43, and GPIO 4 of the PM660 is the line with which
+ * the chip asks the power chip for its reference clock. 0xfeed0001 stands for the pin controller; the module puts
+ * the real reference there, because the labels of the boot image's device tree all point to a dummy node. */
+/dts-v1/;
+/plugin/;
+/ {
+	fragment@0 {
+		target-path = "/soc@0/pinctrl@3400000";
+		__overlay__ {
+			grus_nfc_int: grus-nfc-int-state {
+				pins = "gpio44";
+				function = "gpio";
+				drive-strength = <2>;
+				bias-pull-up;
+			};
+			grus_nfc_en: grus-nfc-enable-state {
+				pins = "gpio12", "gpio43";
+				function = "gpio";
+				drive-strength = <2>;
+				bias-disable;
+			};
+		};
+	};
+	fragment@1 {
+		target-path = "/soc@0/spmi@c440000/pmic@0/gpio@c000";
+		__overlay__ {
+			grus_nfc_clkreq: grus-nfc-clkreq-state {
+				pins = "gpio4";
+				function = "normal";
+				input-enable;
+				bias-disable;
+				power-source = <1>;
+			};
+		};
+	};
+	fragment@2 {
+		target-path = "/soc@0/geniqup@8c0000/i2c@88c000";
+		__overlay__ {
+			clock-frequency = <400000>;
+			status = "okay";
+			nfc@28 {
+				compatible = "nxp,nxp-nci-i2c";
+				reg = <0x28>;
+				interrupts-extended = <0xfeed0001 44 1>; /* rising edge */
+				enable-gpios = <0xfeed0001 12 0>;
+				firmware-gpios = <0xfeed0001 43 0>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&grus_nfc_int &grus_nfc_en &grus_nfc_clkreq>;
+			};
+		};
+	};
+};

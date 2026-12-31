@@ -1,0 +1,102 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+"""Mi 9 SE: NFC tags (reader chip NXP, kernel driver nxp-nci, system service neard).
+
+While the phone is unlocked the reader looks for tags. A tag that carries a link or a text gives a notification; a link
+opens only when you tap "Open", never by itself. While the phone is locked or its screen is off the reader is switched off:
+that saves the battery, and nobody can make a locked phone open something by holding a tag to it.
+grus-nfc             the service (per user, started with the session)
+grus-nfc status      what the reader does right now"""
+import sys, gi
+gi.require_version('Gio', '2.0')
+from gi.repository import Gio, GLib
+NEARD, ADAPTER, TAG, RECORD, PROPS = 'org.neard', 'org.neard.Adapter', 'org.neard.Tag', 'org.neard.Record', 'org.freedesktop.DBus.Properties'
+SCHEMES = ('http', 'https', 'geo', 'mailto', 'tel', 'sms')       # what "Open" may start
+ICON = 'page.grus.Nfc-symbolic'
+
+class Nfc:
+    def __init__(self):
+        self.system = Gio.bus_get_sync(Gio.BusType.SYSTEM); self.session = Gio.bus_get_sync(Gio.BusType.SESSION)
+        self.locked = True; self.note_id = 0; self.uri = None; self.shown = set(); self.pending = {}
+        self.om = Gio.DBusObjectManagerClient.new_for_bus_sync(Gio.BusType.SYSTEM, Gio.DBusObjectManagerClientFlags.NONE, NEARD, '/', None, None, None)
+        self.om.connect('object-added', self.on_added); self.om.connect('object-removed', self.on_removed); self.om.connect('notify::name-owner', lambda *a: self.apply())
+        self.session.signal_subscribe('org.gnome.ScreenSaver', 'org.gnome.ScreenSaver', 'ActiveChanged', '/org/gnome/ScreenSaver', None, Gio.DBusSignalFlags.NONE, lambda c, s, p, i, n, v: self.set_locked(v.unpack()[0]))
+        self.session.signal_subscribe('org.freedesktop.Notifications', 'org.freedesktop.Notifications', 'ActionInvoked', '/org/freedesktop/Notifications', None, Gio.DBusSignalFlags.NONE, self.on_action)
+        try: self.locked = self.session.call_sync('org.gnome.ScreenSaver', '/org/gnome/ScreenSaver', 'org.gnome.ScreenSaver', 'GetActive', None, None, Gio.DBusCallFlags.NONE, 3000, None).unpack()[0]
+        except GLib.Error as e: print('lock state unknown, reader stays off:', e.message, file=sys.stderr)
+        self.apply(); GLib.timeout_add_seconds(5, self.apply)        # a poll that ended (tag taken away) starts again
+
+    def adapters(self): return [o.get_object_path() for o in self.om.get_objects() if o.get_interface(ADAPTER)]
+    def tags(self): return [o for o in self.om.get_objects() if o.get_interface(TAG)]
+    def get(self, path, name):
+        try: return self.system.call_sync(NEARD, path, PROPS, 'Get', GLib.Variant('(ss)', (ADAPTER, name)), None, Gio.DBusCallFlags.NONE, 3000, None).unpack()[0]
+        except GLib.Error: return None
+    def call(self, path, method, args=None):
+        try: self.system.call_sync(NEARD, path, ADAPTER, method, args, None, Gio.DBusCallFlags.NONE, 5000, None); return True
+        except GLib.Error as e:
+            if 'Already' not in e.message and 'In progress' not in e.message and 'No such' not in e.message: print(f'{method}: {e.message}', file=sys.stderr)
+            return False
+    def power(self, path, on):
+        try: self.system.call_sync(NEARD, path, PROPS, 'Set', GLib.Variant('(ssv)', (ADAPTER, 'Powered', GLib.Variant('b', on))), None, Gio.DBusCallFlags.NONE, 8000, None)
+        except GLib.Error as e: print(f'power {"on" if on else "off"}: {e.message}', file=sys.stderr)
+
+    def set_locked(self, locked): self.locked = bool(locked); self.apply()
+    def apply(self):
+        for a in self.adapters():
+            powered, polling = self.get(a, 'Powered'), self.get(a, 'Polling')
+            if self.locked:
+                if polling: self.call(a, 'StopPollLoop')
+                if powered: self.power(a, False)
+            else:
+                if not powered: self.power(a, True)
+                if not polling and not self.tags(): self.call(a, 'StartPollLoop', GLib.Variant('(s)', ('Initiator',)))
+        return True
+
+    def on_added(self, om, obj):
+        path = obj.get_object_path()
+        if obj.get_interface(TAG):          # a tag without a readable record still gets a word, a moment later
+            self.pending[path] = GLib.timeout_add(1500, self.plain_tag, path)
+        rec = obj.get_interface(RECORD)
+        if rec and not self.locked: self.record(path, rec)
+    def on_removed(self, om, obj):
+        path = obj.get_object_path(); self.shown.discard(path)
+        if path in self.pending: GLib.source_remove(self.pending.pop(path))
+        if obj.get_interface(TAG): GLib.timeout_add(600, lambda: self.apply() and False)
+    def plain_tag(self, path):
+        self.pending.pop(path, None)
+        if not any(p.startswith(path + '/') for p in self.shown) and not self.locked:
+            self.notify('NFC', 'A tag or card was detected. It carries no link or text for the phone.', None)
+        return False
+    def record(self, path, rec):
+        prop = lambda n: (rec.get_cached_property(n).unpack() if rec.get_cached_property(n) else None)
+        kind, uri, text = prop('Type'), prop('URI'), prop('Representation')
+        if path in self.shown: return
+        self.shown.add(path)
+        if uri: self.notify('NFC tag', uri if not text else f'{text}\n{uri}', uri if uri.split(':', 1)[0].lower() in SCHEMES else None)
+        elif text: self.notify('NFC tag', text, None)
+        else: self.notify('NFC tag', f'The tag carries something this phone cannot show ({kind or "unknown kind"}).', None)
+
+    def notify(self, title, body, uri):
+        self.uri = uri; actions = ['open', 'Open'] if uri else []
+        try: self.note_id = self.session.call_sync('org.freedesktop.Notifications', '/org/freedesktop/Notifications', 'org.freedesktop.Notifications', 'Notify',
+                GLib.Variant('(susssasa{sv}i)', ('NFC', self.note_id, ICON, title, body[:300], actions, {'category': GLib.Variant('s', 'device')}, 0)), None, Gio.DBusCallFlags.NONE, 3000, None).unpack()[0]
+        except GLib.Error as e: print('notification:', e.message, file=sys.stderr)
+    def on_action(self, conn, sender, path, iface, name, params):
+        nid, action = params.unpack()
+        if nid == self.note_id and action == 'open' and self.uri and not self.locked:
+            try: Gio.AppInfo.launch_default_for_uri(self.uri, None)
+            except GLib.Error as e: print('open:', e.message, file=sys.stderr)
+
+def status():
+    try: om = Gio.DBusObjectManagerClient.new_for_bus_sync(Gio.BusType.SYSTEM, Gio.DBusObjectManagerClientFlags.NONE, NEARD, '/', None, None, None)
+    except GLib.Error as e: print('neard does not answer:', e.message); return 1
+    ads = [o for o in om.get_objects() if o.get_interface(ADAPTER)]
+    if not ads: print('no NFC reader (is the module grus_nfc loaded, does neard run?)'); return 1
+    for o in ads:
+        i = o.get_interface(ADAPTER); p = lambda n: i.get_cached_property(n).unpack()
+        print(f'{o.get_object_path().rsplit("/", 1)[1]}: {"on" if p("Powered") else "off"}, {"looking for tags" if p("Polling") else "not looking"}, tags present: {sum(1 for t in om.get_objects() if t.get_interface(TAG))}')
+    return 0
+
+if __name__ == '__main__':
+    if len(sys.argv) > 1: sys.exit(status() if sys.argv[1] == 'status' else (print(__doc__) or 2))
+    n = Nfc(); GLib.MainLoop().run()

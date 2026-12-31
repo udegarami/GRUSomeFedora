@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=Mi 9 SE: NFC tags (reader on while the phone is unlocked)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/libexec/grus-nfc
+Restart=on-failure
+RestartSec=10
