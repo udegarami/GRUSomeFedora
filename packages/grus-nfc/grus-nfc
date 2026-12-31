@@ -17,7 +17,7 @@ ICON = 'page.grus.Nfc-symbolic'
 class Nfc:
     def __init__(self):
         self.system = Gio.bus_get_sync(Gio.BusType.SYSTEM); self.session = Gio.bus_get_sync(Gio.BusType.SESSION)
-        self.locked = True; self.note_id = 0; self.uri = None; self.shown = set(); self.pending = {}; self.fails = 0; self.wait_until = 0
+        self.locked = True; self.note_id = 0; self.uri = None; self.shown = set(); self.pending = {}; self.said = 0; self.fails = 0; self.wait_until = 0
         self.om = Gio.DBusObjectManagerClient.new_for_bus_sync(Gio.BusType.SYSTEM, Gio.DBusObjectManagerClientFlags.NONE, NEARD, '/', None, None, None)
         self.om.connect('object-added', self.on_added); self.om.connect('object-removed', self.on_removed); self.om.connect('notify::name-owner', lambda *a: self.apply())
         self.session.signal_subscribe('org.gnome.ScreenSaver', 'org.gnome.ScreenSaver', 'ActiveChanged', '/org/gnome/ScreenSaver', None, Gio.DBusSignalFlags.NONE, lambda c, s, p, i, n, v: self.set_locked(v.unpack()[0]))
@@ -62,19 +62,28 @@ class Nfc:
         rec = obj.get_interface(RECORD)
         if rec and not self.locked: self.record(path, rec)
     def on_removed(self, om, obj):
-        path = obj.get_object_path(); self.shown.discard(path)
-        if path in self.pending: GLib.source_remove(self.pending.pop(path))
+        path = obj.get_object_path()
+        if path in self.pending:            # neard lets go of a card it cannot read at once (bank card, ticket, ID): that is no reason to stay silent
+            GLib.source_remove(self.pending[path]); self.plain_tag(path)
+        self.shown.discard(path)
         if obj.get_interface(TAG): GLib.timeout_add(600, lambda: self.apply() and False)
     def plain_tag(self, path):
         self.pending.pop(path, None)
         if not any(p.startswith(path + '/') for p in self.shown) and not self.locked:
-            self.notify('NFC', 'A tag or card was detected. It carries no link or text for the phone.', None)
+            now, before, self.said = time.monotonic(), self.said, time.monotonic()
+            if now - before < 8: return False       # the same card still lies there and was found once more
+            print('card found, nothing to show', flush=True)     # for the journal: never what is on it
+            self.notify('NFC', 'Card or tag found. It holds no link or text for the phone.', None)
         return False
     def record(self, path, rec):
         prop = lambda n: (rec.get_cached_property(n).unpack() if rec.get_cached_property(n) else None)
         kind, uri, text = prop('Type'), prop('URI'), prop('Representation')
         if path in self.shown: return
         self.shown.add(path)
+        tag = path.rsplit('/', 1)[0]
+        if tag in self.pending: GLib.source_remove(self.pending.pop(tag))      # this one has something to say
+        self.said = time.monotonic()
+        print(f'tag found: {"link" if uri else "text" if text else "other"}', flush=True)
         if uri: self.notify('NFC tag', uri if not text else f'{text}\n{uri}', uri if uri.split(':', 1)[0].lower() in SCHEMES else None)
         elif text: self.notify('NFC tag', text, None)
         else: self.notify('NFC tag', f'The tag carries something this phone cannot show ({kind or "unknown kind"}).', None)

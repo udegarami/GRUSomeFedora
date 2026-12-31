@@ -2,6 +2,7 @@
 #include "record.h"
 #include "cam.h"
 #include "convert.h"
+#include "loud.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -9,6 +10,7 @@
 #include <gst/app/gstappsrc.h>
 #include <gst/gst.h>
 #include <gst/video/video.h>
+#include <glib/gstdio.h>
 #include <linux/dma-buf.h>
 #include <sys/ioctl.h>
 #ifdef __ARM_NEON
@@ -74,7 +76,7 @@ bool Recorder::start(const std::string &path, int inWidth, int inHeight, int rot
 		" ! v4l2h264enc name=chip output-io-mode=%s extra-controls=\"controls,%svideo_bitrate_mode=0,video_bitrate=%d,video_peak_bitrate=%d,video_gop_size=30\" ! video/x-h264,profile=(string)high,level=(string)4.2"
 		" ! h264parse ! taginject tags=\"image-orientation=%s\" scope=stream ! queue max-size-time=4000000000 max-size-bytes=0 max-size-buffers=0 ! mp4mux name=mux faststart=false ! filesink name=file %s",
 		width, height, gpu_ ? "dmabuf-import" : "auto", getenv("KAMERA_CHIP") ? getenv("KAMERA_CHIP") : "", bitrate, bitrate * 3 / 2, turn,
-		sound ? "pulsesrc client-name=Camera buffer-time=200000 ! audio/x-raw,rate=48000 ! queue max-size-time=2000000000 max-size-bytes=0 max-size-buffers=0 ! audioconvert ! audio/x-raw,channels=2 ! fdkaacenc bitrate=160000 ! aacparse ! queue ! mux." : "");
+		sound ? "pulsesrc client-name=Camera buffer-time=200000 ! audio/x-raw,rate=48000 ! queue max-size-time=2000000000 max-size-bytes=0 max-size-buffers=0 ! audioconvert ! audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2 ! identity name=voice ! fdkaacenc bitrate=160000 ! aacparse ! queue ! mux." : "");
 	GError *e = nullptr; pipeline_ = gst_parse_launch(text, &e);
 	if (e) { error_ = e->message; g_error_free(e); if (pipeline_) { gst_object_unref(pipeline_); pipeline_ = nullptr; } return false; }
 	source_ = gst_bin_get_by_name(GST_BIN(pipeline_), "camera"); GstElement *file = gst_bin_get_by_name(GST_BIN(pipeline_), "file"); g_object_set(file, "location", path.c_str(), nullptr); gst_object_unref(file);
@@ -82,6 +84,11 @@ bool Recorder::start(const std::string &path, int inWidth, int inHeight, int rot
 	GstElement *chip = gst_bin_get_by_name(GST_BIN(pipeline_), "chip"); GstPad *out = gst_element_get_static_pad(chip, "src");
 	gst_pad_add_probe(out, GST_PAD_PROBE_TYPE_BUFFER, +[](GstPad *, GstPadProbeInfo *i, gpointer) -> GstPadProbeReturn { GstBuffer *slow = GST_PAD_PROBE_INFO_BUFFER(i), *b = gst_buffer_copy_deep(slow); if (b) { i->data = b; gst_buffer_unref(slow); } return GST_PAD_PROBE_OK; }, nullptr, nullptr);
 	gst_object_unref(out); gst_object_unref(chip);
+	loud_.reset(); if (GstElement *voice = gst_bin_get_by_name(GST_BIN(pipeline_), "voice")) {
+		loud_ = std::make_unique<Loudness>(48000, 2); GstPad *pad = gst_element_get_static_pad(voice, "src");
+		gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, +[](GstPad *, GstPadProbeInfo *i, gpointer l) -> GstPadProbeReturn { GstBuffer *b = gst_buffer_make_writable(GST_PAD_PROBE_INFO_BUFFER(i)); i->data = b; GstMapInfo m; if (gst_buffer_map(b, &m, GST_MAP_READWRITE)) { static_cast<Loudness *>(l)->run(reinterpret_cast<int16_t *>(m.data), m.size / 4); gst_buffer_unmap(b, &m); } return GST_PAD_PROBE_OK; }, loud_.get(), nullptr);
+		gst_object_unref(pad); gst_object_unref(voice);
+	}
 	/* The same clock as the camera's time stamps */
 	GstClock *clock = GST_CLOCK(g_object_new(GST_TYPE_SYSTEM_CLOCK, "clock-type", GST_CLOCK_TYPE_MONOTONIC, nullptr)); gst_pipeline_use_clock(GST_PIPELINE(pipeline_), clock);
 	GstBus *bus = gst_element_get_bus(pipeline_);
@@ -130,12 +137,15 @@ void Recorder::stop(std::function<void(bool)> done)
 
 void Recorder::finish(bool ok)
 {
-	{ std::lock_guard<std::mutex> g(lock_); running_ = false; } if (timer_) { g_source_remove(timer_); timer_ = 0; } if (watch_) { g_source_remove(watch_); watch_ = 0; }
+	bool was; { std::lock_guard<std::mutex> g(lock_); was = running_; running_ = false; } if (timer_) { g_source_remove(timer_); timer_ = 0; } if (watch_) { g_source_remove(watch_); watch_ = 0; }
 	if (gpu_) {
 		const auto t = gpu_->times(); char text[200]; snprintf(text, sizeof(text), "GPU %.1f + %.1f + %.1f ms, motion %.1f ms per image, %d without memory%s", t.small, t.mixing, t.picture, t.motion, t.noMemory, t.simple ? ", too slow for the noise reduction" : ""); speed_ = text; full_ += t.noMemory; gpu_.reset();
 	} else if (images_) speed_ = "conversion " + std::to_string(convert_ / images_) + " ms per image";
 	if (pipeline_) { gst_element_set_state(pipeline_, GST_STATE_NULL); if (source_) gst_object_unref(source_); gst_object_unref(pipeline_); pipeline_ = source_ = nullptr; }
-	if (auto d = std::move(done_)) { done_ = nullptr; d(ok); }
+	if (loud_) { char text[90]; snprintf(text, sizeof(text), "; sound %.0f dB louder (speech %.0f, room %.0f)", loud_->gain(), loud_->speech(), loud_->noise()); speed_ += text; loud_.reset(); }
+	/* A recording that never got anything leaves no empty file in the gallery */
+	if (GStatBuf s; !ok && !path_.empty() && !g_stat(path_.c_str(), &s) && !s.st_size) g_unlink(path_.c_str());
+	if (auto d = std::move(done_)) { done_ = nullptr; d(ok); } else if (was && ended) ended(ok);
 }
 
 std::string Recorder::state() { return gpu_ ? gpu_->state() : ""; }

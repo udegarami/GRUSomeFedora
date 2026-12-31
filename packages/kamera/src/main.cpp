@@ -5,6 +5,8 @@
 #include "convert.h"
 #include "stack.h"
 #include "focuspixels.h"
+#include <csignal>
+#include <glib-unix.h>
 #include <adwaita.h>
 #include "code.h"
 #include "text.h"
@@ -220,14 +222,14 @@ void showVideoState()
 
 void videoDone(bool ok)
 {
-	app.stopping = false; setLed(false); if (app.keepAwake) { gtk_application_uninhibit(gtk_window_get_application(app.window), app.keepAwake); app.keepAwake = 0; }
+	app.stopping = false; app.cam->recording = false; setLed(false); if (app.keepAwake) { gtk_application_uninhibit(gtk_window_get_application(app.window), app.keepAwake); app.keepAwake = 0; }
 	fprintf(stderr, "video: %d images, %d lost (%d chip too slow, %d never came), %s, %s\n", app.recorder.images(), app.recorder.lost(), app.recorder.full(), app.recorder.late(), app.recorder.speed().c_str(), ok ? "saved" : app.recorder.error().c_str());
 	Recorder &r = app.recorder; const bool good = ok && r.images() > 0;
 	if (good) {
 		GBytes *b = g_bytes_new(r.small.data(), r.small.size()); GdkPixbuf *p = gdk_pixbuf_new_from_bytes(b, GDK_COLORSPACE_RGB, FALSE, 8, r.smallWidth, r.smallHeight, r.smallWidth * 3); g_bytes_unref(b);
 		GdkPixbuf *t = gdk_pixbuf_rotate_simple(p, app.videoTurn == 90 ? GDK_PIXBUF_ROTATE_CLOCKWISE : app.videoTurn == 180 ? GDK_PIXBUF_ROTATE_UPSIDEDOWN : app.videoTurn == 270 ? GDK_PIXBUF_ROTATE_COUNTERCLOCKWISE : GDK_PIXBUF_ROTATE_NONE); g_object_unref(p); showThumbnail(app.videoPath, t);
 	}
-	app.cam->focusContinuous(); gtk_label_set_text(GTK_LABEL(app.hint), good ? "" : "The video could not be saved"); showVideoState(); pauseOrGoOn();
+	app.cam->focusContinuous(); gtk_label_set_text(GTK_LABEL(app.hint), good ? "" : r.images() < 10 ? "Recording did not start, please try again" : "The video could not be saved"); showVideoState(); pauseOrGoOn();
 	if (app.quitAfter && app.window) gtk_window_close(app.window); else if (app.video && app.active) app.recorder.prepare(app.cam->imageWidth(), app.cam->imageHeight());
 	/* For tests: to the photos and back, then the next video */
 	if (app.again > 0 && app.again--) {
@@ -455,6 +457,7 @@ gboolean tick(gpointer)
 
 void openCam()
 {
+	app.recorder.ended = videoDone;	/* also when it ends by itself: light off, button free */
 	app.cam = std::make_unique<Cam>();
 	app.cam->onPreview = [](const Preview &p, uint64_t token) { uint64_t old = 0; bool drop = false, post = false; { std::lock_guard<std::mutex> g(app.previewLock); if (app.have) { old = app.token; drop = true; } app.preview = p; app.token = token; app.have = true; if (!app.scheduled) { app.scheduled = true; post = true; } } if (drop) app.cam->release(old); if (post) g_idle_add_full(G_PRIORITY_DEFAULT, showPreview, nullptr, nullptr); };
 	app.cam->onImage = [](const Preview &view, const uint8_t *image, int64_t time, uint64_t token) { if (!app.recorder.push(view, image, time, [token] { if (app.cam) app.cam->release(token); })) app.cam->release(token); };
@@ -541,6 +544,8 @@ int main(int argc, char **argv)
 	/* For tests: --lens=MODEL, --shoot=MILLISECONDS takes a picture and quits, --flash=0..2, --record=SECONDS with --shoot makes a video instead */
 	for (int i = 1; i < argc; i++) { const std::string a = argv[i]; if (a.starts_with("--lens=")) app.lensArgument = a.substr(7); else if (a.starts_with("--shoot=")) app.shootAfter = atoi(a.c_str() + 8); else if (a.starts_with("--again=")) app.again = atoi(a.c_str() + 8); else if (a.starts_with("--flash=")) app.flashArgument = atoi(a.c_str() + 8); else if (a.starts_with("--record=")) { app.video = true; app.recordFor = atoi(a.c_str() + 9); } }
 	app.started = g_get_monotonic_time(); AdwApplication *gtk = adw_application_new("page.grus.Kamera", app.shootAfter >= 0 ? G_APPLICATION_NON_UNIQUE : G_APPLICATION_DEFAULT_FLAGS); g_signal_connect(gtk, "activate", G_CALLBACK(activate), nullptr);
+	/* Ended from outside: close as with the back key, so that the light goes off and a video gets its end */
+	for (int sig : { SIGTERM, SIGINT, SIGHUP }) g_unix_signal_add(sig, [](gpointer) -> gboolean { if (app.window) gtk_window_close(app.window); else exit(0); return G_SOURCE_CONTINUE; }, nullptr);
 	const int r = g_application_run(G_APPLICATION(gtk), 1, argv); { std::lock_guard<std::mutex> g(app.jobLock); app.quit = true; } app.jobReady.notify_one(); if (app.worker.joinable()) app.worker.join();
 	app.cam.reset(); g_object_unref(gtk); return r;
 }

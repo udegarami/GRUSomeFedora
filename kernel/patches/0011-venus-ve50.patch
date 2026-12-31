@@ -2,7 +2,8 @@ Subject: media: venus: end of stream and time stamps on firmware VE.5.0
 
 The firmware rejects the made-up addresses that mark the end of a stream, so a real buffer of 4 KB is used. The encoder derives the time stamps
 from the frame rate: GStreamer hands over frame numbers as seconds, and the files became nine times too big. After a seek the decoder hands its
-capture buffers to the firmware also when the capture queue was started first, as GStreamer does; it hung before.
+capture buffers to the firmware also when the capture queue was started first, as GStreamer does; it hung before. SDM670/710/712 get their own entry with one video core: the second one refuses sessions (error 0x100e), so
+recording next to an open player failed.
 
 --- a/drivers/media/platform/qcom/venus/core.c
 +++ b/drivers/media/platform/qcom/venus/core.c

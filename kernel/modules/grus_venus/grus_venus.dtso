@@ -6,6 +6,7 @@
 	fragment@0 {
 		target-path = "/soc@0/video-codec@aa00000";
 		__overlay__ {
+			compatible = "qcom,sdm670-venus", "qcom,sdm845-venus-v2";	/* one video core, else a second program gets errors */
 			firmware-name = "qcom/sdm710/grus/venus.mdt";
 			status = "okay";
 		};

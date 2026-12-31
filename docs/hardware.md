@@ -77,8 +77,10 @@ Hardware decoding and encoding of H.264 and H.265 (Venus). GStreamer picks the d
 * The encoder got time stamps that did not fit the frame rate, which made files nine times too big.
 * After a jump inside a video GStreamer restarts the queue for pictures before the one for data. The driver never gave its picture buffers to the
   firmware then, and decoding hung (`vdec_start_output()` does it now).
-* The firmware refuses a second decoding at the same time (session error 100e). Fedora's video player therefore uses one window here, see
-  `packages/showtime`. The same patch keeps it from hanging when a video is tapped twice.
+* Mainline treats the chip like the SDM845 with two video cores and sends a second program to the second one. Here the firmware refuses that
+  (session error 100e): recording failed while a player was open. `grus_venus` names the chip `qcom,sdm670-venus`, for which the driver uses
+  one core, and playing and recording work side by side.
+* Fedora's video player uses one window here, see `packages/showtime`. The same patch keeps it from hanging when a video is tapped twice.
 * **Never unload `venus_core` on a running phone:** it resets at once.
 
 ## USB
