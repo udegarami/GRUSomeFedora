@@ -1,6 +1,6 @@
 --- a/data/mobi.phosh.shell.gschema.xml
 +++ b/data/mobi.phosh.shell.gschema.xml
-@@ -35,6 +35,39 @@
+@@ -35,6 +35,49 @@
    <!-- Legacy schema -->
  
    <schema id="sm.puri.phosh" path="/sm/puri/phosh/">
@@ -10,6 +10,16 @@
 +      <description>
 +        Whether the home page shows the battery, the calendar and the
 +        media player below the clock.
++      </description>
++    </key>
++
++    <key name="lockscreen-depth" type="b">
++      <default>true</default>
++      <summary>Clock behind the foreground of the lock screen picture</summary>
++      <description>
++        Whether the lock screen clock stands behind the hills, trees or
++        buildings of the picture when it has a skyline (or a cut-out file
++        next to it).
 +      </description>
 +    </key>
 +
@@ -40,7 +50,7 @@
      <key name="favorites" type="as">
        <default>[ 'org.gnome.Calls.desktop',
                   'sm.puri.Chatty.desktop',
-@@ -160,6 +193,16 @@
+@@ -160,6 +203,16 @@
        </description>
      </key>
  
@@ -57,7 +67,7 @@
      <key name="require-unlock" type="b">
        <default>true</default>
        <summary>Require authentication in lockscreen</summary>
-@@ -193,6 +236,33 @@
+@@ -193,6 +246,33 @@
          will wake up the screen.
        </description>
      </key>
@@ -8549,7 +8559,16 @@
                                                                          guint *indicators_shift,
 --- a/src/lockscreen-bg.c
 +++ b/src/lockscreen-bg.c
-@@ -35,9 +35,163 @@
+@@ -21,6 +21,8 @@
+ 
+ #include <gtk/gtk.h>
+ 
++#include <math.h>
++
+ /**
+  * PhoshLockscreenBg:
+  *
+@@ -35,9 +37,353 @@
  
    gboolean              configured;
    gboolean              use_background;
@@ -8559,6 +8578,8 @@
 +  int                   depth_scale;
 +  int                   depth_y;    /* first row of the cut-out, device pixels */
 +  int                   depth_top;  /* highest point of the foreground, logical pixels, -1: none */
++  gboolean              depth_wanted;
++  GSettings            *settings;
  };
  G_DEFINE_TYPE (PhoshLockscreenBg, phosh_lockscreen_bg, PHOSH_TYPE_LAYER_SURFACE)
  
@@ -8578,7 +8599,7 @@
 +
 +
 +static GdkPixbuf *
-+load_depth_mask (PhoshLockscreenBg *self, int width, int height)
++load_depth_mask (PhoshLockscreenBg *self, int width, int height, gboolean *has_file)
 +{
 +  g_autoptr (GdkPixbuf) mask = NULL;
 +  g_autoptr (GError) err = NULL;
@@ -8601,6 +8622,7 @@
 +  mask_path = g_strconcat (path, DEPTH_SUFFIX, NULL);
 +  if (!g_file_test (mask_path, G_FILE_TEST_IS_REGULAR))
 +    return NULL;
++  *has_file = TRUE;
 +
 +  mask = gdk_pixbuf_new_from_file (mask_path, &err);
 +  if (!mask) {
@@ -8623,45 +8645,222 @@
 +}
 +
 +
++/* How hard a step in colour (0..255) has to be to end the sky */
++#define SKY_STEP 7
++/* The search works on a small copy of about this width */
++#define SKY_WIDTH 270
++/* Sky ends are looked for below this part of the height */
++#define SKY_START 0.3
++
++static int
++cmp_int (gconstpointer a, gconstpointer b)
++{
++  return *(const int *) a - *(const int *) b;
++}
++
++
++static inline gboolean
++sky_same (const gint16 *a, const gint16 *b)
++{
++  return ABS (a[0] - b[0]) < SKY_STEP && ABS (a[1] - b[1]) < SKY_STEP && ABS (a[2] - b[2]) < SKY_STEP;
++}
++
++/*
++ * Finds the skyline of a picture: for each column the row where the sky ends.
++ * The sky is everything that can be reached from the top edge without crossing
++ * a hard step in colour: haze and soft clouds let it through, hills, trees and
++ * buildings don't. Returns %NULL for pictures without a clear skyline.
++ * (The same search as tools/depth-mask/grus-depth-mask.)
++ */
++static int *
++find_skyline (GdkPixbuf *pixbuf)
++{
++  int width = gdk_pixbuf_get_width (pixbuf), height = gdk_pixbuf_get_height (pixbuf);
++  int stride = gdk_pixbuf_get_rowstride (pixbuf), chan = gdk_pixbuf_get_n_channels (pixbuf);
++  const guchar *pix = gdk_pixbuf_read_pixels (pixbuf);
++  int f = MAX (1, width / SKY_WIDTH), sw = width / f, sh = height / f;
++  int start = height * SKY_START, k, found = 0, high = 0, top = height;
++  g_autofree gint16 *small = NULL;
++  g_autofree gint16 *tmp = NULL;
++  g_autofree guint8 *row = NULL;
++  g_autofree int *low = NULL;
++  g_autofree int *coarse = NULL;
++  g_autofree int *ridge = NULL;
++  g_autofree int *win = NULL;
++  int *out;
++
++  if (sw < 16 || sh < 16)
++    return NULL;
++
++  /* A small copy (means of f x f pixels), slightly blurred */
++  small = g_new (gint16, sw * sh * 3);
++  tmp = g_new (gint16, sw * sh * 3);
++  for (int y = 0; y < sh; y++) {
++    for (int x = 0; x < sw; x++) {
++      guint sum[3] = { 0, 0, 0 };
++
++      for (int j = 0; j < f; j++) {
++        const guchar *p = pix + (y * f + j) * stride + x * f * chan;
++
++        for (int i = 0; i < f; i++, p += chan) {
++          sum[0] += p[0];
++          sum[1] += p[1];
++          sum[2] += p[2];
++        }
++      }
++      for (int c = 0; c < 3; c++)
++        tmp[(y * sw + x) * 3 + c] = sum[c] / (f * f);
++    }
++  }
++  for (int pass = 0; pass < 2; pass++) {
++    gint16 *src = pass ? small : tmp, *dst = pass ? tmp : small;
++    int n = pass ? sh : sw, m = pass ? sw : sh, step = pass ? sw * 3 : 3, line = pass ? 3 : sw * 3;
++
++    /* 1 4 6 4 1, along the rows first, then along the columns */
++    for (int j = 0; j < m; j++) {
++      for (int i = 0; i < n; i++) {
++        for (int c = 0; c < 3; c++) {
++          const gint16 *q = src + j * line + c;
++          int i0 = MAX (i - 2, 0), i1 = MAX (i - 1, 0), i3 = MIN (i + 1, n - 1), i4 = MIN (i + 2, n - 1);
++
++          dst[j * line + i * step + c] = (q[i0 * step] + 4 * q[i1 * step] + 6 * q[i * step] +
++                                          4 * q[i3 * step] + q[i4 * step] + 8) / 16;
++        }
++      }
++    }
++  }
++  /* The result of the two passes is in `tmp` */
++
++  /* Row by row: sky comes from the row above or from a neighbour */
++  row = g_new (guint8, sw);
++  low = g_new0 (int, sw);
++  memset (row, 1, sw);
++  for (int y = 1; y < sh; y++) {
++    const gint16 *cur = tmp + y * sw * 3, *above = cur - sw * 3;
++    gboolean any = FALSE;
++
++    for (int x = 0; x < sw; x++)
++      row[x] = row[x] && sky_same (cur + x * 3, above + x * 3);
++    for (int x = 1; x < sw; x++)
++      row[x] = row[x] || (row[x - 1] && sky_same (cur + x * 3, cur + x * 3 - 3));
++    for (int x = sw - 2; x >= 0; x--)
++      row[x] = row[x] || (row[x + 1] && sky_same (cur + x * 3, cur + x * 3 + 3));
++
++    /* Below the lowest piece of sky everything is foreground; thin leaks don't count */
++    for (int x = 0; x < sw; x++) {
++      gboolean wide = TRUE;
++
++      for (int i = -2; i <= 2 && wide; i++)
++        wide = row[CLAMP (x + i, 0, sw - 1)];
++      if (wide)
++        low[x] = y + 1;
++      any |= row[x];
++    }
++    if (!any)
++      break;
++  }
++
++  /* Back to the picture's size, stray columns smoothed away */
++  coarse = g_new (int, sw);
++  for (int x = 0; x < sw; x++) {
++    coarse[x] = low[x] >= sh - 1 ? height : low[x] * f;
++    coarse[x] = MAX (coarse[x], start);
++  }
++  ridge = g_new (int, width);
++  for (int x = 0; x < width; x++) {
++    double pos = (x + 0.5) / f - 0.5;
++    int i = CLAMP ((int) floor (pos), 0, sw - 1), j = MIN (i + 1, sw - 1);
++    double t = CLAMP (pos - i, 0.0, 1.0);
++
++    ridge[x] = coarse[i] + (coarse[j] - coarse[i]) * t;
++  }
++  k = MAX (5, (width / 150) | 1);
++  win = g_new (int, k);
++  out = g_new (int, width);
++  for (int x = 0; x < width; x++) {
++    for (int i = 0; i < k; i++)
++      win[i] = ridge[CLAMP (x + i - k / 2, 0, width - 1)];
++    qsort (win, k, sizeof (int), cmp_int);
++    out[x] = win[k / 2];
++  }
++
++  /* Is that a skyline a clock can stand behind? */
++  for (int x = width * 15 / 100; x < width * 85 / 100; x++) {
++    if (out[x] >= height)
++      continue;
++    found++;
++    if (out[x] <= start + 2)
++      high++;
++    top = MIN (top, out[x]);
++  }
++  k = width * 85 / 100 - width * 15 / 100;
++  if (found * 10 < k * 6 || high * 10 > found * 3 || top > height * 82 / 100) {
++    g_debug ("No clear skyline: found in %d of %d columns, %d of them at the start, top %d of %d",
++             found, k, high, top, height);
++    g_free (out);
++    return NULL;
++  }
++
++  return out;
++}
++
++
 +static void
 +update_depth (PhoshLockscreenBg *self, int scale)
 +{
 +  g_autoptr (GdkPixbuf) mask = NULL;
++  g_autofree int *ridge = NULL;
++  gboolean has_file = FALSE;
 +  int old_top = self->depth_top;
 +  int width, height, top = -1, rows, first;
-+  int m_stride, m_chan, p_stride, p_chan, d_stride;
-+  const guchar *m_pix, *p_pix;
++  int m_stride = 0, m_chan = 0, p_stride, p_chan, d_stride;
++  const guchar *m_pix = NULL, *p_pix;
 +  guchar *d_pix;
 +
 +  g_clear_pointer (&self->depth, cairo_surface_destroy);
 +  self->depth_top = -1;
 +
-+  if (!self->pixbuf || !self->bg_image)
++  if (!self->pixbuf || !self->bg_image || !self->depth_wanted)
 +    goto out;
 +
 +  width = gdk_pixbuf_get_width (self->pixbuf);
 +  height = gdk_pixbuf_get_height (self->pixbuf);
-+  mask = load_depth_mask (self, width, height);
-+  if (!mask)
-+    goto out;
 +
-+  m_pix = gdk_pixbuf_read_pixels (mask);
-+  m_stride = gdk_pixbuf_get_rowstride (mask);
-+  m_chan = gdk_pixbuf_get_n_channels (mask);
++  /* A cut-out made for the picture wins (an all black one switches the effect off
++   * for that picture), otherwise the skyline is looked for */
++  mask = load_depth_mask (self, width, height, &has_file);
++  if (mask) {
++    m_pix = gdk_pixbuf_read_pixels (mask);
++    m_stride = gdk_pixbuf_get_rowstride (mask);
++    m_chan = gdk_pixbuf_get_n_channels (mask);
 +
-+  /* The highest point of the foreground, specks and the picture's rim left out */
-+  for (int y = 0; y < height && top < 0; y++) {
-+    const guchar *row = m_pix + y * m_stride;
-+    int n = 0;
++    /* The highest point of the foreground, specks and the picture's rim left out */
++    for (int y = 0; y < height && top < 0; y++) {
++      const guchar *row = m_pix + y * m_stride;
++      int n = 0;
 +
-+    for (int x = width * 15 / 100; x < width * 85 / 100; x++) {
-+      n = row[x * m_chan] > 127 ? n + 1 : 0;
-+      if (n >= 4 * scale) {
-+        top = y;
-+        break;
++      for (int x = width * 15 / 100; x < width * 85 / 100; x++) {
++        n = row[x * m_chan] > 127 ? n + 1 : 0;
++        if (n >= 4 * scale) {
++          top = y;
++          break;
++        }
 +      }
 +    }
++  } else if (!has_file) {
++    gint64 begin = g_get_monotonic_time ();
++
++    ridge = find_skyline (self->pixbuf);
++    if (ridge) {
++      top = height;
++      for (int x = width * 15 / 100; x < width * 85 / 100; x++)
++        top = MIN (top, ridge[x]);
++    }
++    g_debug ("Looking for the skyline took %d ms", (int) ((g_get_monotonic_time () - begin) / 1000));
 +  }
++
++  if (!mask && !ridge)
++    goto out;
 +
 +  if (top < DEPTH_MIN_TOP * scale || top > height - DEPTH_MIN_BELOW * scale) {
 +    g_debug ("Foreground at row %d of %d: no place for the clock", top, height);
@@ -8684,12 +8883,21 @@
 +  d_stride = cairo_image_surface_get_stride (self->depth);
 +
 +  for (int y = 0; y < rows; y++) {
-+    const guchar *m = m_pix + (first + y) * m_stride;
++    const guchar *m = mask ? m_pix + (first + y) * m_stride : NULL;
 +    const guchar *p = p_pix + (first + y) * p_stride;
 +    guint32 *d = (guint32 *) (d_pix + y * d_stride);
 +
-+    for (int x = 0; x < width; x++, m += m_chan, p += p_chan) {
-+      guint a = m[0];
++    for (int x = 0; x < width; x++, p += p_chan) {
++      guint a;
++
++      if (mask) {
++        a = m[x * m_chan];
++      } else {
++        /* A soft edge of three rows */
++        int below = first + y - ridge[x];
++
++        a = below >= 2 ? 255 : below < -1 ? 0 : (below + 1) * 85;
++      }
 +
 +      if (a == 0)
 +        d[x] = 0;
@@ -8703,7 +8911,8 @@
 +  self->depth_scale = scale;
 +  self->depth_y = first;
 +  self->depth_top = top / scale;
-+  g_debug ("Foreground of the lock screen picture starts at %d", self->depth_top);
++  g_debug ("Foreground of the lock screen picture starts at %d (%s)", self->depth_top,
++           mask ? "cut-out file" : "skyline found");
 +
 + out:
 +  if (old_top != self->depth_top)
@@ -8713,7 +8922,7 @@
  
  static void
  update_image (PhoshLockscreenBg *self)
-@@ -62,6 +216,7 @@
+@@ -62,6 +408,7 @@
      GdkPixbuf *pixbuf = phosh_background_image_get_pixbuf (self->bg_image);
      self->pixbuf = phosh_utils_pixbuf_scale_to_min (pixbuf, width * scale, height * scale);
    }
@@ -8721,24 +8930,35 @@
  
    gtk_widget_queue_draw (GTK_WIDGET (self));
  }
-@@ -121,6 +276,8 @@
+@@ -121,6 +468,18 @@
  
    self->use_background = !phosh_style_manager_is_high_contrast (style_manager);
    gtk_widget_queue_draw (GTK_WIDGET (self));
 +  if (self->depth)
 +    g_signal_emit (self, signals[DEPTH_CHANGED], 0);
++}
++
++
++static void
++on_depth_setting_changed (PhoshLockscreenBg *self)
++{
++  self->depth_wanted = g_settings_get_boolean (self->settings, "lockscreen-depth");
++  if (self->configured)
++    update_depth (self, MAX (1, gtk_widget_get_scale_factor (GTK_WIDGET (self))));
++  gtk_widget_queue_draw (GTK_WIDGET (self));
  }
  
  
-@@ -131,6 +288,7 @@
+@@ -131,6 +490,8 @@
  
    g_clear_object (&self->bg_image);
    g_clear_object (&self->pixbuf);
 +  g_clear_pointer (&self->depth, cairo_surface_destroy);
++  g_clear_object (&self->settings);
  
    G_OBJECT_CLASS (phosh_lockscreen_bg_parent_class)->finalize (object);
  }
-@@ -150,6 +308,15 @@
+@@ -150,6 +511,15 @@
    layer_surface_class->configured = phosh_lockscreen_bg_configured;
  
    gtk_widget_class_set_css_name (widget_class, "phosh-lockscreen-bg");
@@ -8754,16 +8974,20 @@
  }
  
  
-@@ -158,6 +325,8 @@
+@@ -158,6 +528,12 @@
  {
    PhoshStyleManager *style_manager;
  
 +  self->depth_top = -1;
++  self->settings = g_settings_new ("sm.puri.phosh");
++  self->depth_wanted = g_settings_get_boolean (self->settings, "lockscreen-depth");
++  g_signal_connect_object (self->settings, "changed::lockscreen-depth",
++                           G_CALLBACK (on_depth_setting_changed), self, G_CONNECT_SWAPPED);
 +
    style_manager = phosh_shell_get_style_manager (phosh_shell_get_default ());
    self->use_background = !phosh_style_manager_is_high_contrast (style_manager);
    g_signal_connect_object (style_manager,
-@@ -198,3 +367,42 @@
+@@ -198,3 +574,42 @@
    g_set_object (&self->bg_image, image);
    update_image (self);
  }
@@ -9189,6 +9413,129 @@
    clock = gtk_widget_get_frame_clock (priv->entry_pin);
    now = gdk_frame_clock_get_frame_time (clock);
    gtk_widget_add_tick_callback (GTK_WIDGET (self),
+--- a/src/lockscreen-manager.c
++++ b/src/lockscreen-manager.c
+@@ -65,6 +65,7 @@
+   GDesktopBackgroundStyle  bg_style;
+   PhoshBackgroundImage    *cached_bg_image;
+   GCancellable            *bg_load_cancel;
++  gint64                   bg_load_start;  /* monotonic time, 0: nothing is being loaded */
+ 
+   gboolean                 locked;
+   gboolean                 locking;
+@@ -86,13 +87,19 @@
+ 
+   image = phosh_background_cache_fetch_finish (cache, res, &err);
+   if (!image) {
+-    phosh_async_error_warn (err, "Failed to load background image");
++    /* `self` may be gone when the load was cancelled */
++    if (g_error_matches (err, G_IO_ERROR, G_IO_ERROR_CANCELLED))
++      g_debug ("Load of the lock screen picture was cancelled");
++    else
++      g_warning ("Failed to load background image: %s", err->message);
+     return;
+   }
+ 
+   g_assert (PHOSH_IS_LOCKSCREEN_MANAGER (self));
+   g_assert (PHOSH_IS_BACKGROUND_CACHE (cache));
+ 
++  self->bg_load_start = 0;
++
+   g_set_object (&self->cached_bg_image, image);
+   if (self->lockscreen)
+     phosh_lockscreen_set_bg_image (self->lockscreen, self->cached_bg_image);
+@@ -107,6 +114,7 @@
+   g_cancellable_cancel (self->bg_load_cancel);
+   g_clear_object (&self->bg_load_cancel);
+   self->bg_load_cancel = g_cancellable_new ();
++  self->bg_load_start = g_get_monotonic_time ();
+ 
+   phosh_background_cache_fetch_async (cache,
+                                       self->bg_file,
+@@ -158,12 +166,10 @@
+ }
+ 
+ 
+-static void
+-on_picture_params_changed (PhoshLockscreenManager *self)
++static GFile *
++get_picture_file (PhoshLockscreenManager *self)
+ {
+-  PhoshBackgroundCache *cache = phosh_background_cache_get_default ();
+   GDesktopBackgroundStyle style;
+-  g_autoptr (GFile) file = NULL;
+   g_autofree char *uri = NULL;
+ 
+   uri = g_settings_get_string (self->bg_settings, KEY_PICTURE_URI);
+@@ -172,9 +178,19 @@
+   if (!gm_str_is_null_or_empty (uri) &&
+       g_str_has_prefix (uri, "file:///") &&
+       style != G_DESKTOP_BACKGROUND_STYLE_NONE) {
+-    file = g_file_new_for_uri (uri);
++    return g_file_new_for_uri (uri);
+   }
+ 
++  return NULL;
++}
++
++
++static void
++on_picture_params_changed (PhoshLockscreenManager *self)
++{
++  PhoshBackgroundCache *cache = phosh_background_cache_get_default ();
++  g_autoptr (GFile) file = get_picture_file (self);
++
+   if (phosh_util_file_equal (self->bg_file, file))
+     return;
+ 
+@@ -194,6 +210,38 @@
+ }
+ 
+ 
++/*
++ * A lock screen is about to be shown and its picture isn't there: the settings
++ * may have named no picture when the shell started, or a load got lost.
++ */
++static void
++ensure_background (PhoshLockscreenManager *self)
++{
++  g_autoptr (GFile) file = NULL;
++
++  if (self->cached_bg_image)
++    return;
++
++  file = get_picture_file (self);
++  if (!phosh_util_file_equal (self->bg_file, file)) {
++    g_message ("Lock screen picture: the settings changed unnoticed, loading it now");
++    on_picture_params_changed (self);
++    return;
++  }
++
++  if (!self->bg_file)
++    return;
++
++  /* A load that started a moment ago will still deliver */
++  if (self->bg_load_start && g_get_monotonic_time () - self->bg_load_start < 3 * G_USEC_PER_SEC)
++    return;
++
++  g_message ("Lock screen picture wasn't loaded (%s), trying again",
++             self->bg_load_start ? "a load never came back" : "no load under way");
++  load_background (self);
++}
++
++
+ static void
+ on_lockscreen_unlock (PhoshLockscreenManager *self, PhoshLockscreen *lockscreen)
+ {
+@@ -316,6 +364,8 @@
+   primary_monitor = phosh_shell_get_primary_monitor (shell);
+   g_assert (PHOSH_IS_MONITOR (primary_monitor));
+ 
++  ensure_background (self);
++
+   /* The primary output gets the clock, keypad, ... */
+   self->lockscreen = PHOSH_LOCKSCREEN (phosh_lockscreen_new (
+                                          lockscreen_type,
 --- a/src/media-player.c
 +++ b/src/media-player.c
 @@ -13,7 +13,7 @@

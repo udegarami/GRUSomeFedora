@@ -27,11 +27,17 @@ wallpaper, a clock and widgets, and the apps one swipe away.
 * The top bar reads like the one of other phones (`top-panel.c`, `top-panel.ui`): the time first, then one small icon per app that has
   notifications; on the right the state icons with Bluetooth, Wi-Fi, mobile network and the battery last. Where the display has a notch in the
   middle, a spacer of the notch's width keeps that place free (`layout-manager.c`).
-* The lock screen clock can stand behind the foreground of the wallpaper, as on other phones (`lockscreen-bg.c`, `lockscreen.c`): when
-  a cut-out lies next to the picture (`beach.jpg` → `beach.depth.png`, a grey picture, white where the foreground is), the clock is
-  moved so that the highest point of the foreground covers the foot of the digits, the date goes above it, and the foreground is painted
-  over the clock. While the page slides up to the keypad the clock rises out and the foreground stays. Without a cut-out nothing
-  changes. `tools/depth-mask/grus-depth-mask PICTURE` makes a cut-out for pictures with sky above a skyline.
+* The lock screen clock stands behind the foreground of the wallpaper, as on other phones (`lockscreen-bg.c`, `lockscreen.c`). The
+  shell looks for the skyline of the picture itself: the sky is everything that can be reached from the top edge without crossing a
+  hard step in colour, so haze and soft clouds let it through and hills, trees and buildings don't (a few milliseconds on a small
+  copy of the picture). The clock is moved so that the highest point of the foreground covers the foot of the digits, the date goes
+  above it, and the foreground is painted over the clock. While the page slides up to the keypad the clock rises out and the
+  foreground stays. A picture without a clear skyline keeps the usual lock screen. A cut-out file next to the picture wins over the
+  search (`beach.jpg` → `beach.depth.png`, grey, white where the foreground is; an all black one switches the effect off for that
+  picture); `tools/depth-mask/grus-depth-mask PICTURE` makes one and shows what the search finds. Switch for all pictures:
+  `gsettings set sm.puri.phosh lockscreen-depth false`.
+* The lock screen asks for its picture again when it is shown without one (`lockscreen-manager.c`): on the phone the picture was
+  lost at the start of the session and the lock screen stayed black until the settings changed.
 
 ## Display server (package `phoc`)
 
