@@ -4,7 +4,7 @@
 
 Name:     phosh
 Version:  0.57.0
-Release:  35%{?dist}.grus
+Release:  36%{?dist}.grus
 Summary:  Graphical shell for mobile devices
 License:  GPL-3.0-or-later
 URL:      https://gitlab.gnome.org/World/Phosh/phosh
@@ -180,6 +180,7 @@ desktop-file-validate \
 %{_libdir}/phosh/plugins/location-quick-setting.plugin
 %{_libdir}/phosh/plugins/mobile-data-quick-setting.plugin
 %{_libdir}/phosh/plugins/night-light-quick-setting.plugin
+%{_libdir}/phosh/plugins/nfc-quick-setting.plugin
 %{_libdir}/phosh/plugins/simple-custom-quick-setting.plugin
 %{_libdir}/phosh/plugins/ticket-box.plugin
 %{_libdir}/phosh/plugins/upcoming-events.plugin
@@ -198,6 +199,7 @@ desktop-file-validate \
 %{_libdir}/phosh/plugins/libphosh-plugin-location-quick-setting.so
 %{_libdir}/phosh/plugins/libphosh-plugin-mobile-data-quick-setting.so
 %{_libdir}/phosh/plugins/libphosh-plugin-night-light-quick-setting.so
+%{_libdir}/phosh/plugins/libphosh-plugin-nfc-quick-setting.so
 %{_libdir}/phosh/plugins/libphosh-plugin-simple-custom-quick-setting.so
 %{_libdir}/phosh/plugins/libphosh-plugin-ticket-box.so
 %{_libdir}/phosh/plugins/libphosh-plugin-upcoming-events.so
@@ -233,7 +235,7 @@ desktop-file-validate \
 %{_libdir}/pkgconfig/libphosh-0.45.pc
 
 %changelog
-* Sun Dec 27 2026 Mi 9 SE port <noreply@localhost> - 0.57.0-35.grus
+* Sun Dec 27 2026 Mi 9 SE port <noreply@localhost> - 0.57.0-36.grus
 - Home page that can be arranged, with widgets in several sizes and app icons, PIN pads, back from the edges, screenshot keys, settings panel, app list, only apps turn to the side
 
 * Thu Aug 20 2026 Sam Day <me@samcday.com> - 0.57.0-1

@@ -101,6 +101,20 @@
      <key name="wakeup-screen-urgency" enum="mobi.phosh.shell.NotificationUrgency">
        <default>'critical'</default>
        <summary>Notification urgency that wakes up the screen</summary>
+@@ -218,5 +298,13 @@
+         The list of currently enabled plugins on the quick settings box.
+       </description>
+     </key>
++    <key name="quick-settings-hidden" type="as">
++      <default>[]</default>
++      <summary>List of built-in quick settings that are not shown</summary>
++      <description>
++        Built-in quick settings the user took out of the quick settings box: wwan, wifi, bt, battery,
++        rotate, feedback, torch, docked, vpn.
++      </description>
++    </key>
+   </schema>
+ </schemalist>
 --- a/data/mobi.phosh.Shell.Search.service.in
 +++ b/data/mobi.phosh.Shell.Search.service.in
 @@ -1,3 +1,3 @@
@@ -118,9 +132,293 @@
  libsystemd_dep = dependency('libsystemd', 'libelogind', version: '>= 241')
  mm_glib_dep = dependency('mm-glib', version: '>= 1.24')
  network_agent_dep = dependency('libsecret-1')
+--- a/plugins/meson.build
++++ b/plugins/meson.build
+@@ -72,6 +72,7 @@
+   'dark-mode-quick-setting',
+   'location-quick-setting',
+   'mobile-data-quick-setting',
++  'nfc-quick-setting',
+   'night-light-quick-setting',
+   'pomodoro-quick-setting',
+   'scaling-quick-setting',
+--- a/plugins/nfc-quick-setting/icons/nfc-disabled-symbolic.svg
++++ b/plugins/nfc-quick-setting/icons/nfc-disabled-symbolic.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><g fill="none" opacity="1" stroke="#2e3436" stroke-width="1.6" stroke-linecap="round"><path d="M4.2 5.6a4 4 0 0 1 0 4.8"/><path d="M7.2 3.6a7 7 0 0 1 0 8.8"/><path d="M10.2 1.8a10 10 0 0 1 0 12.4"/><path d="M2 14.2L14.2 2" stroke-width="1.8"/></g></svg>
+--- a/plugins/nfc-quick-setting/icons/nfc-symbolic.svg
++++ b/plugins/nfc-quick-setting/icons/nfc-symbolic.svg
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><g fill="none" stroke="#2e3436" stroke-width="1.6" stroke-linecap="round"><path d="M4.2 5.6a4 4 0 0 1 0 4.8"/><path d="M7.2 3.6a7 7 0 0 1 0 8.8"/><path d="M10.2 1.8a10 10 0 0 1 0 12.4"/></g></svg>
+--- a/plugins/nfc-quick-setting/meson.build
++++ b/plugins/nfc-quick-setting/meson.build
+@@ -0,0 +1,48 @@
++name = 'nfc-quick-setting'
++
++nfc_quick_setting_resources = gnome.compile_resources(
++  'phosh-plugin-nfc-quick-setting-resources',
++  'phosh-plugin-nfc-quick-setting.gresources.xml',
++  c_name: 'phosh_plugin_nfc_quick_setting',
++)
++
++nfc_quick_setting_plugin_sources = files(
++  'nfc-quick-setting.c',
++  'phosh-plugin-nfc-quick-setting.c',
++)
++
++phosh_nfc_quick_setting_plugin = shared_module(
++  'phosh-plugin-nfc-quick-setting',
++  nfc_quick_setting_plugin_sources,
++  nfc_quick_setting_resources,
++  c_args: [
++    '-DG_LOG_DOMAIN="phosh-plugin-@0@"'.format(name),
++    '-DPLUGIN_NAME="@0@"'.format(name),
++  ],
++  dependencies: plugin_dep,
++  install: true,
++  install_dir: plugins_dir,
++)
++
++pluginconf = configuration_data()
++pluginconf.set('name', name)
++pluginconf.set('plugins_dir', plugins_dir)
++
++i18n.merge_file(
++  input: configure_file(
++    input: name + '.desktop.in.in',
++    output: name + '.desktop.in',
++    configuration: pluginconf,
++  ),
++  output: name + '.plugin',
++  po_dir: meson.project_source_root() / 'po',
++  install: true,
++  install_dir: plugins_dir,
++  type: 'desktop',
++)
++
++install_data(
++  'icons/nfc-symbolic.svg',
++  rename: 'nfc-quick-setting-symbolic.svg',
++  install_dir: phosh_plugin_icon_dir,
++)
+--- a/plugins/nfc-quick-setting/nfc-quick-setting.c
++++ b/plugins/nfc-quick-setting/nfc-quick-setting.c
+@@ -0,0 +1,104 @@
++/*
++ * Copyright (C) 2026 The Phosh Developers
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++#include "nfc-quick-setting.h"
++
++#include <glib/gi18n.h>
++
++#define NFC_SCHEMA "page.grus.Nfc"
++#define NFC_KEY "enabled"
++
++/**
++ * PhoshNfcQuickSetting:
++ *
++ * Switches the NFC reader on and off. The switch is a setting that the service looking for
++ * tags follows (grus-nfc); without that service the quick setting can't be used.
++ */
++
++struct _PhoshNfcQuickSetting {
++  PhoshQuickSetting parent;
++
++  GSettings        *settings;
++  PhoshStatusIcon  *info;
++};
++
++G_DEFINE_TYPE (PhoshNfcQuickSetting, phosh_nfc_quick_setting, PHOSH_TYPE_QUICK_SETTING);
++
++
++static void
++update (PhoshNfcQuickSetting *self)
++{
++  gboolean on = self->settings && g_settings_get_boolean (self->settings, NFC_KEY);
++
++  g_object_set (self->info,
++                "icon-name", on ? "nfc-symbolic" : "nfc-disabled-symbolic",
++                "info", _("NFC"),
++                NULL);
++  g_object_set (self, "active", on, NULL);
++}
++
++
++static void
++on_clicked (PhoshNfcQuickSetting *self)
++{
++  if (!self->settings)
++    return;
++
++  g_settings_set_boolean (self->settings, NFC_KEY, !g_settings_get_boolean (self->settings, NFC_KEY));
++}
++
++
++static void
++phosh_nfc_quick_setting_finalize (GObject *object)
++{
++  PhoshNfcQuickSetting *self = PHOSH_NFC_QUICK_SETTING (object);
++
++  g_clear_object (&self->settings);
++
++  G_OBJECT_CLASS (phosh_nfc_quick_setting_parent_class)->finalize (object);
++}
++
++
++static void
++phosh_nfc_quick_setting_class_init (PhoshNfcQuickSettingClass *klass)
++{
++  GObjectClass *object_class = (GObjectClass *)klass;
++  GtkWidgetClass *widget_class = GTK_WIDGET_CLASS (klass);
++
++  object_class->finalize = phosh_nfc_quick_setting_finalize;
++
++  gtk_widget_class_set_template_from_resource (widget_class,
++                                               "/mobi/phosh/plugins/nfc-quick-setting/qs.ui");
++
++  gtk_widget_class_bind_template_child (widget_class, PhoshNfcQuickSetting, info);
++
++  gtk_widget_class_bind_template_callback (widget_class, on_clicked);
++}
++
++
++static void
++phosh_nfc_quick_setting_init (PhoshNfcQuickSetting *self)
++{
++  GSettingsSchemaSource *source = g_settings_schema_source_get_default ();
++  g_autoptr (GSettingsSchema) schema = NULL;
++
++  gtk_widget_init_template (GTK_WIDGET (self));
++
++  gtk_icon_theme_add_resource_path (gtk_icon_theme_get_default (),
++                                    "/mobi/phosh/plugins/nfc-quick-setting/icons");
++
++  /* The setting belongs to the NFC service: no service, no switch */
++  schema = source ? g_settings_schema_source_lookup (source, NFC_SCHEMA, TRUE) : NULL;
++  if (schema && g_settings_schema_has_key (schema, NFC_KEY)) {
++    self->settings = g_settings_new_full (schema, NULL, NULL);
++    g_signal_connect_swapped (self->settings, "changed::" NFC_KEY, G_CALLBACK (update), self);
++  } else {
++    g_debug ("No schema " NFC_SCHEMA ", NFC can't be switched");
++    gtk_widget_set_sensitive (GTK_WIDGET (self), FALSE);
++  }
++
++  update (self);
++}
+--- a/plugins/nfc-quick-setting/nfc-quick-setting.desktop.in.in
++++ b/plugins/nfc-quick-setting/nfc-quick-setting.desktop.in.in
+@@ -0,0 +1,8 @@
++[Plugin]
++# Translators: This is an internal id, no need to translate it
++Id=@name@
++Name=NFC Quick Setting
++Types=quick-setting;
++Comment=Switch the NFC reader on and off
++Plugin=@plugins_dir@/libphosh-plugin-@name@.so
++Icon=nfc-quick-setting
+--- a/plugins/nfc-quick-setting/nfc-quick-setting.h
++++ b/plugins/nfc-quick-setting/nfc-quick-setting.h
+@@ -0,0 +1,19 @@
++/*
++ * Copyright (C) 2026 The Phosh Developers
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++#pragma once
++
++#include "quick-setting.h"
++
++G_BEGIN_DECLS
++
++#define PHOSH_TYPE_NFC_QUICK_SETTING phosh_nfc_quick_setting_get_type ()
++
++G_DECLARE_FINAL_TYPE (PhoshNfcQuickSetting,
++                      phosh_nfc_quick_setting,
++                      PHOSH, NFC_QUICK_SETTING, PhoshQuickSetting)
++
++G_END_DECLS
+--- a/plugins/nfc-quick-setting/phosh-plugin-nfc-quick-setting.c
++++ b/plugins/nfc-quick-setting/phosh-plugin-nfc-quick-setting.c
+@@ -0,0 +1,38 @@
++/*
++ * Copyright (C) 2026 The Phosh Developers
++ *
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++#include "nfc-quick-setting.h"
++#include "phosh-plugin.h"
++
++
++char **g_io_phosh_plugin_nfc_quick_setting_query (void);
++
++
++void
++g_io_module_load (GIOModule *module)
++{
++  g_type_module_use (G_TYPE_MODULE (module));
++
++  g_io_extension_point_implement (PHOSH_PLUGIN_EXTENSION_POINT_QUICK_SETTING_WIDGET,
++                                  PHOSH_TYPE_NFC_QUICK_SETTING,
++                                  PLUGIN_NAME,
++                                  10);
++}
++
++
++void
++g_io_module_unload (GIOModule *module)
++{
++}
++
++
++char **
++g_io_phosh_plugin_nfc_quick_setting_query (void)
++{
++  char *extension_points[] = {PHOSH_PLUGIN_EXTENSION_POINT_QUICK_SETTING_WIDGET, NULL};
++
++  return g_strdupv (extension_points);
++}
+--- a/plugins/nfc-quick-setting/phosh-plugin-nfc-quick-setting.gresources.xml
++++ b/plugins/nfc-quick-setting/phosh-plugin-nfc-quick-setting.gresources.xml
+@@ -0,0 +1,8 @@
++<?xml version="1.0" encoding="utf-8"?>
++<gresources>
++  <gresource prefix="/mobi/phosh/plugins/nfc-quick-setting/">
++    <file preprocess="xml-stripblanks">qs.ui</file>
++    <file compressed="true">icons/nfc-symbolic.svg</file>
++    <file compressed="true">icons/nfc-disabled-symbolic.svg</file>
++  </gresource>
++</gresources>
+--- a/plugins/nfc-quick-setting/qs.ui
++++ b/plugins/nfc-quick-setting/qs.ui
+@@ -0,0 +1,12 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<interface>
++  <requires lib="gtk+" version="3.24"/>
++  <template class="PhoshNfcQuickSetting" parent="PhoshQuickSetting">
++    <property name="status-icon">info</property>
++    <signal name="clicked" handler="on_clicked" object="PhoshNfcQuickSetting" swapped="yes"/>
++  </template>
++  <object class="PhoshStatusIcon" id="info">
++    <property name="visible">1</property>
++    <property name="pixel-size">16</property>
++  </object>
++</interface>
 --- a/po/POTFILES.in
 +++ b/po/POTFILES.in
-@@ -41,6 +41,7 @@
+@@ -5,6 +5,7 @@
+ plugins/caffeine-quick-setting/caffeine-quick-setting.desktop.in.in
+ plugins/calendar/calendar.desktop.in.in
+ plugins/dark-mode-quick-setting/dark-mode-quick-setting.desktop.in.in
++plugins/nfc-quick-setting/nfc-quick-setting.desktop.in.in
+ plugins/emergency-info/emergency-info.desktop.in.in
+ plugins/launcher-box/launcher-box.desktop.in.in
+ plugins/location-quick-setting/location-quick-setting.desktop.in.in
+@@ -41,6 +42,7 @@
  src/favorite-list-model.c
  src/feedbackinfo.c
  src/feedback-manager.c
@@ -128,6 +426,14 @@
  src/home.c
  src/idle-manager.c
  src/layersurface.c
+@@ -120,6 +122,7 @@
+ plugins/caffeine-quick-setting/prefs/caffeine-quick-setting-prefs.c
+ plugins/caffeine-quick-setting/prefs/prefs.ui
+ plugins/dark-mode-quick-setting/dark-mode-quick-setting.c
++plugins/nfc-quick-setting/nfc-quick-setting.c
+ plugins/emergency-info/emergency-info.c
+ plugins/emergency-info/emergency-info.ui
+ plugins/emergency-info/prefs/emergency-info-prefs.c
 --- a/searchd/searchd.c
 +++ b/searchd/searchd.c
 @@ -59,6 +59,8 @@
@@ -11000,6 +11306,98 @@
    g_ptr_array_remove (self->children, child);
 +  update_looks (self);
  }
+--- a/src/quick-settings.c
++++ b/src/quick-settings.c
+@@ -21,6 +21,24 @@
+ #include "wifi-status-page.h"
+ 
+ #define CUSTOM_QUICK_SETTINGS_SCHEMA "sm.puri.phosh.plugins"
++#define HIDDEN_QUICK_SETTINGS_KEY "quick-settings-hidden"
++
++/* The built-in quick settings: the name in the settings, the tile, and what says whether the hardware is there */
++static const struct {
++  const char *name;
++  const char *tile;
++  const char *info;
++} builtin_quick_settings[] = {
++  { "wwan", "wwan_qs", NULL },
++  { "wifi", "wifi_qs", NULL },
++  { "bt", "bt_qs", NULL },
++  { "battery", "battery_qs", NULL },
++  { "rotate", "rotate_qs", NULL },
++  { "feedback", "feedback_qs", "feedbackinfo" },
++  { "torch", "torch_qs", "torchinfo" },
++  { "docked", "docked_qs", "dockedinfo" },
++  { "vpn", "vpn_qs", "vpninfo" },
++};
+ #define CUSTOM_QUICK_SETTINGS_KEY "quick-settings"
+ 
+ /**
+@@ -249,6 +267,31 @@
+ }
+ 
+ 
++/* A built-in quick setting shows when the user didn't take it out and its hardware is there */
++static void
++update_builtin_quick_settings (PhoshQuickSettings *self)
++{
++  g_auto (GStrv) hidden = g_settings_get_strv (self->plugin_settings, HIDDEN_QUICK_SETTINGS_KEY);
++
++  for (int i = 0; i < G_N_ELEMENTS (builtin_quick_settings); i++) {
++    GObject *tile, *info;
++    gboolean show;
++
++    tile = gtk_widget_get_template_child (GTK_WIDGET (self), PHOSH_TYPE_QUICK_SETTINGS,
++                                          builtin_quick_settings[i].tile);
++    g_return_if_fail (GTK_IS_WIDGET (tile));
++
++    show = !g_strv_contains ((const char *const *) hidden, builtin_quick_settings[i].name);
++    if (show && builtin_quick_settings[i].info) {
++      info = gtk_widget_get_template_child (GTK_WIDGET (self), PHOSH_TYPE_QUICK_SETTINGS,
++                                            builtin_quick_settings[i].info);
++      g_object_get (info, "present", &show, NULL);
++    }
++    gtk_widget_set_visible (GTK_WIDGET (tile), show);
++  }
++}
++
++
+ static void
+ phosh_quick_settings_dispose (GObject *object)
+ {
+@@ -284,6 +327,11 @@
+                                                "/mobi/phosh/ui/quick-settings.ui");
+ 
+   gtk_widget_class_bind_template_child (widget_class, PhoshQuickSettings, box);
++  for (int i = 0; i < G_N_ELEMENTS (builtin_quick_settings); i++) {
++    gtk_widget_class_bind_template_child_full (widget_class, builtin_quick_settings[i].tile, FALSE, 0);
++    if (builtin_quick_settings[i].info)
++      gtk_widget_class_bind_template_child_full (widget_class, builtin_quick_settings[i].info, FALSE, 0);
++  }
+ 
+   gtk_widget_class_bind_template_callback (widget_class, on_wwan_clicked);
+   gtk_widget_class_bind_template_callback (widget_class, on_wifi_clicked);
+@@ -318,6 +366,20 @@
+                            G_CALLBACK (load_custom_quick_settings), self, G_CONNECT_SWAPPED);
+ 
+   load_custom_quick_settings (self, NULL, NULL);
++
++  g_signal_connect_object (self->plugin_settings, "changed::" HIDDEN_QUICK_SETTINGS_KEY,
++                           G_CALLBACK (update_builtin_quick_settings), self, G_CONNECT_SWAPPED);
++  for (int i = 0; i < G_N_ELEMENTS (builtin_quick_settings); i++) {
++    GObject *info;
++
++    if (!builtin_quick_settings[i].info)
++      continue;
++    info = gtk_widget_get_template_child (GTK_WIDGET (self), PHOSH_TYPE_QUICK_SETTINGS,
++                                          builtin_quick_settings[i].info);
++    g_signal_connect_object (info, "notify::present",
++                             G_CALLBACK (update_builtin_quick_settings), self, G_CONNECT_SWAPPED);
++  }
++  update_builtin_quick_settings (self);
+ }
+ 
+ 
 --- a/src/rotation-manager.c
 +++ b/src/rotation-manager.c
 @@ -41,6 +41,8 @@
@@ -12306,7 +12704,7 @@
  
  /* Toggle buttions to open details in settings */
  button.phosh-settings-details,
-@@ -246,6 +366,216 @@
+@@ -246,8 +366,221 @@
  }
  
  /*
@@ -12321,6 +12719,7 @@
 +phosh-top-panel.light .phosh-clock-box,
 +phosh-top-panel.light .phosh-settings-menu,
 +phosh-top-panel.light stack > box:not(#top-bar-bin),
++phosh-top-panel.light #settings-edit,
 +phosh-top-panel.light #settings-gear {
 +  color: @grus_paper_ink;
 +}
@@ -12346,6 +12745,7 @@
 +  background: @grus_paper_tile_hover;
 +}
 +
++phosh-top-panel.light #settings-edit,
 +phosh-top-panel.light #settings-gear {
 +  background: none;
 +  text-shadow: none;
@@ -12522,8 +12922,11 @@
 +/*
   * Settings gear button
   */
++#settings-edit,
  #settings-gear {
-@@ -262,7 +592,6 @@
+   background: none;
+ }
+@@ -262,7 +595,6 @@
    background-position: center;
    background-size: 150px 15px;
    background-repeat: no-repeat;
@@ -12531,7 +12934,7 @@
  }
  
  .p-active #powerbar {
-@@ -291,6 +620,16 @@
+@@ -291,6 +623,16 @@
   * Overview (app grid with favorites and activities)
   */
  
@@ -12548,7 +12951,7 @@
  phosh-activity > widget > button {
    background: none;
    transition: none;
-@@ -302,12 +641,15 @@
+@@ -302,12 +644,15 @@
    padding: 0px;
  }
  
@@ -12569,7 +12972,7 @@
    outline: none;
  }
  
-@@ -336,7 +678,8 @@
+@@ -336,7 +681,8 @@
    background-color: @phosh_activity_bg_color;
  }
  
@@ -12579,7 +12982,7 @@
    background: none;
    color: @phosh_fg_color;
  }
-@@ -349,6 +692,496 @@
+@@ -349,6 +695,496 @@
    border-radius: 50%;
  }
  
@@ -13076,7 +13479,7 @@
  .phosh-overview {
    background: none;
    color: @phosh_fg_color;
-@@ -369,15 +1202,17 @@
+@@ -369,15 +1205,17 @@
  }
  
  /* Search Bar */
@@ -13097,7 +13500,7 @@
    color: inherit;
  }
  
-@@ -386,9 +1221,14 @@
+@@ -386,9 +1224,14 @@
    opacity: 0.7;
  }
  
@@ -13114,7 +13517,7 @@
  }
  
  phosh-app-grid {
-@@ -396,6 +1236,32 @@
+@@ -396,6 +1239,32 @@
    color: @phosh_fg_color;
  }
  
@@ -13147,7 +13550,7 @@
  phosh-app-grid separator {
    background: @phosh_borders_color;
    min-height: 2px;
-@@ -405,28 +1271,41 @@
+@@ -405,28 +1274,41 @@
  
  phosh-app-grid-button button {
    font-size: 0.8rem;
@@ -13195,7 +13598,7 @@
  }
  
  phosh-app-grid-folder-button button:active,
-@@ -434,11 +1313,14 @@
+@@ -434,11 +1316,14 @@
  phosh-app-grid-folder-button button:hover:active,
  phosh-app-grid-folder-button button:focus {
    background: alpha(@phosh_bg_color,.6);
@@ -13212,7 +13615,7 @@
  }
  
  #phosh-filter-adaptive-btn {
-@@ -452,7 +1334,8 @@
+@@ -452,7 +1337,8 @@
  }
  
  /* app-grid button popover */
@@ -13222,7 +13625,7 @@
    padding: 3px;
    font-size: 110%;
  }
-@@ -478,8 +1361,11 @@
+@@ -478,8 +1364,11 @@
  
  /* Clock */
  #phosh-lockscreen-clock {
@@ -13236,7 +13639,7 @@
    font-feature-settings: "tnum";
    margin: 12px 0;
    transition: 200ms ease;
-@@ -488,8 +1374,10 @@
+@@ -488,8 +1377,10 @@
  }
  
  #phosh-lockscreen-date {
@@ -13249,7 +13652,7 @@
    margin: 6px 0;
    transition: 200ms ease;
    text-shadow: 1px 1px 1.1px rgba(0, 0, 0, 0.6);
-@@ -497,7 +1385,7 @@
+@@ -497,7 +1388,7 @@
  
  .p-small #phosh-lockscreen-clock {
    padding-top: 0px;
@@ -13258,7 +13661,7 @@
    transition: 200ms ease;
  }
  .p-small #phosh-lockscreen-date {
-@@ -506,6 +1394,19 @@
+@@ -506,6 +1397,19 @@
    transition: 200ms ease;
  }
  
@@ -13278,7 +13681,7 @@
  /* Lockscreen Arrow */
  .phosh-lockscreen-arrow {
    transition: 400ms linear;
-@@ -548,19 +1449,48 @@
+@@ -548,19 +1452,48 @@
  
  /* Lockscreen keypad */
  phosh-keypad label.digit {
@@ -13334,7 +13737,7 @@
  phosh-keypad image {
    -gtk-icon-shadow: 1px 1px 1.1px rgba(0, 0, 0, 0.6);
  }
-@@ -572,10 +1502,10 @@
+@@ -572,10 +1505,10 @@
  }
  
  phosh-keypad button:active,
@@ -13349,7 +13752,7 @@
  }
  
  phosh-lockscreen button.pin-submit,
-@@ -685,6 +1615,90 @@
+@@ -685,6 +1618,90 @@
    font-size: 120%;
  }
  
@@ -13440,7 +13843,7 @@
  .phosh-end-session-dialog .phosh-end-session-subtitle {
    font-feature-settings: "tnum";
  }
-@@ -1049,6 +2063,22 @@
+@@ -1049,6 +2066,22 @@
    border-radius: 2px;
  }
  
@@ -13463,7 +13866,7 @@
  /*
   * Splash
   */
-@@ -1218,7 +2248,6 @@
+@@ -1218,7 +2251,6 @@
  /* FIXME: an override to prevent double highlighting on some buttons */
  phosh-quick-setting button:focus,
  phosh-app-grid-button button:hover,
@@ -13471,7 +13874,7 @@
  phosh-media-player button:hover {
    background: none;
  }
-@@ -1301,3 +2330,114 @@
+@@ -1301,3 +2333,120 @@
  calendar:selected {
    background-color: @theme_selected_bg_color;
  }
@@ -13530,10 +13933,16 @@
 +  min-height: 36px;
 +}
 +
++#settings-edit,
 +#settings-gear {
 +  min-width: 52px;
 +  min-height: 52px;
 +  padding: 0;
++}
++
++#settings-edit {
++  min-width: 44px;
++  opacity: 0.75;
 +}
 +
 +.phosh-search-bar {
@@ -14726,7 +15135,7 @@
                    </object>
 --- a/src/ui/quick-settings.ui
 +++ b/src/ui/quick-settings.ui
-@@ -6,7 +6,8 @@
+@@ -6,10 +6,10 @@
      <child>
        <object class="PhoshQuickSettingsBox" id="box">
          <property name="visible">1</property>
@@ -14734,8 +15143,92 @@
 +        <property name="spacing">10</property>
 +        <property name="big-tiles">2</property>
          <child>
-           <object class="PhoshQuickSetting">
-             <property name="visible">1</property>
+-          <object class="PhoshQuickSetting">
+-            <property name="visible">1</property>
++          <object class="PhoshQuickSetting" id="wwan_qs">
+             <property name="sensitive" bind-source="wwaninfo" bind-property="present" bind-flags="sync-create"/>
+             <property name="status-icon">wwaninfo</property>
+             <property name="long-press-action-name">panel.launch-panel</property>
+@@ -18,8 +18,7 @@
+           </object>
+         </child>
+         <child>
+-          <object class="PhoshQuickSetting">
+-            <property name="visible">1</property>
++          <object class="PhoshQuickSetting" id="wifi_qs">
+             <property name="sensitive" bind-source="wifiinfo" bind-property="present" bind-flags="sync-create"/>
+             <property name="status-icon">wifiinfo</property>
+             <property name="status-page">wifi_status_page</property>
+@@ -29,8 +28,7 @@
+           </object>
+         </child>
+         <child>
+-          <object class="PhoshQuickSetting">
+-            <property name="visible">1</property>
++          <object class="PhoshQuickSetting" id="bt_qs">
+             <property name="sensitive" bind-source="btinfo" bind-property="present" bind-flags="sync-create"/>
+             <property name="status-icon">btinfo</property>
+             <property name="status-page">bt_status_page</property>
+@@ -40,8 +38,7 @@
+           </object>
+         </child>
+         <child>
+-          <object class="PhoshQuickSetting">
+-            <property name="visible">1</property>
++          <object class="PhoshQuickSetting" id="battery_qs">
+             <property name="sensitive" bind-source="batteryinfo" bind-property="present" bind-flags="sync-create"/>
+             <property name="status-icon">batteryinfo</property>
+             <property name="long-press-action-name">panel.launch-panel</property>
+@@ -50,8 +47,7 @@
+           </object>
+         </child>
+         <child>
+-          <object class="PhoshQuickSetting">
+-            <property name="visible">1</property>
++          <object class="PhoshQuickSetting" id="rotate_qs">
+             <property name="sensitive" bind-source="rotateinfo" bind-property="present" bind-flags="sync-create"/>
+             <property name="status-icon">rotateinfo</property>
+             <signal name="clicked" handler="on_rotate_clicked" object="PhoshQuickSettings" swapped="yes"/>
+@@ -59,8 +55,7 @@
+           </object>
+         </child>
+         <child>
+-          <object class="PhoshQuickSetting">
+-            <property name="visible" bind-source="feedbackinfo" bind-property="present" bind-flags="sync-create"/>
++          <object class="PhoshQuickSetting" id="feedback_qs">
+             <property name="status-icon">feedbackinfo</property>
+             <property name="status-page">feedback_status_page</property>
+             <property name="long-press-action-name">panel.launch-panel</property>
+@@ -69,8 +64,7 @@
+           </object>
+         </child>
+         <child>
+-          <object class="PhoshQuickSetting">
+-            <property name="visible" bind-source="torchinfo" bind-property="present" bind-flags="sync-create"/>
++          <object class="PhoshQuickSetting" id="torch_qs">
+             <property name="status-icon">torchinfo</property>
+             <property name="long-press-action-name">panel.launch-panel</property>
+             <property name="long-press-action-target">(&quot;power&quot;, [&lt;&quot;&quot;&gt;])</property>
+@@ -78,8 +72,7 @@
+           </object>
+         </child>
+         <child>
+-          <object class="PhoshQuickSetting">
+-            <property name="visible" bind-source="dockedinfo" bind-property="present" bind-flags="sync-create"/>
++          <object class="PhoshQuickSetting" id="docked_qs">
+             <property name="status-icon">dockedinfo</property>
+             <property name="long-press-action-name">panel.launch-panel</property>
+             <property name="long-press-action-target">(&quot;display&quot;, [&lt;&quot;&quot;&gt;])</property>
+@@ -87,8 +80,7 @@
+           </object>
+         </child>
+         <child>
+-          <object class="PhoshQuickSetting">
+-            <property name="visible" bind-source="vpninfo" bind-property="present" bind-flags="sync-create"/>
++          <object class="PhoshQuickSetting" id="vpn_qs">
+             <property name="status-icon">vpninfo</property>
+             <property name="long-press-action-name">panel.launch-panel</property>
+             <property name="long-press-action-target">(&quot;network&quot;, [&lt;&quot;&quot;&gt;])</property>
 --- a/src/ui/quick-setting.ui
 +++ b/src/ui/quick-setting.ui
 @@ -7,18 +7,39 @@
@@ -14934,13 +15427,34 @@
                                </object>
                              </child>
                            </object>
-@@ -362,13 +370,11 @@
+@@ -362,13 +370,32 @@
                  <child>
                    <object class="GtkRevealer" id="launch_settings_revealer">
                      <property name="visible">1</property>
 -                    <property name="transition-type">crossfade</property>
 +                    <property name="transition-type">none</property>
                      <child>
++                      <object class="GtkBox">
++                        <property name="visible">1</property>
++                        <property name="spacing">6</property>
++                        <child>
++                          <object class="GtkButton">
++                            <property name="visible">1</property>
++                            <property name="action-name">panel.launch-mobile-panel</property>
++                            <property name="action-target">(&quot;topbar&quot;, @av [])</property>
++                            <property name="valign">end</property>
++                            <property name="name">settings-edit</property>
++                            <property name="tooltip-text" translatable="yes">Choose the quick settings</property>
++                            <child>
++                              <object class="GtkImage">
++                                <property name="visible">1</property>
++                                <property name="icon-name">document-edit-symbolic</property>
++                                <property name="pixel-size">20</property>
++                              </object>
++                            </child>
++                          </object>
++                        </child>
++                        <child>
                        <object class="GtkButton">
                          <property name="visible">1</property>
 -                        <property name="action-name">panel.launch-mobile-panel</property>
@@ -14950,7 +15464,16 @@
                          <property name="valign">end</property>
                          <property name="halign">end</property>
                          <property name="name">settings-gear</property>
-@@ -398,46 +404,40 @@
+@@ -380,6 +407,8 @@
+                           </object>
+                         </child>
+                       </object>
++                        </child>
++                      </object>
+                     </child>
+                   </object>
+                   <packing>
+@@ -398,46 +427,40 @@
      </child>
    </template>
    <object class="PhoshWWanInfo" id="wwaninfo">

@@ -28,7 +28,7 @@ Each folder is one package with its spec file. The ones that change a Fedora pac
 | `grus-file-picker` | the picker of Files for every app that asks the system for a file |
 | `grus-keep` | keeps Calendar ready so that it opens at once |
 | `grus-gps-assist` | loads the predicted satellite orbits into the modem, by a timer |
-| `grus-nfc` | NFC tags: reader on while the phone is unlocked, a notification per tag (needs `neard` and the kernel module `grus_nfc`) |
+| `grus-nfc` | NFC tags: reader on while the phone is unlocked, a notification per tag, switched by the setting `page.grus.Nfc enabled` (needs `neard` and the kernel module `grus_nfc`) |
 | `umtp-responder` | the phone's files in the file manager of a computer over USB (MTP), only while the phone is unlocked |
 | `newpipe-back` | a back key for NewPipe from Flathub (no package, see `install.sh`) |
 

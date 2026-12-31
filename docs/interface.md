@@ -65,6 +65,12 @@ one page or close the top dialog on that key, also when they don't have the keyb
 
 Two large tiles, round switches, and thick sliders for brightness and volume whose filled part shows the value.
 
+* Every switch can be taken out and put back, the built-in ones too (Wi-Fi, Bluetooth, torch and so on): the key
+  `sm.puri.phosh.plugins quick-settings-hidden` lists the built-in ones that are off, and Settings › Phone › Top Bar has a switch for each.
+  A pencil next to the gear in the panel opens that page.
+* A switch for NFC (plugin `nfc-quick-setting`). It sets `page.grus.Nfc enabled`, which the service `grus-nfc` follows; without that
+  service's schema the switch is greyed out.
+
 ## App icons (`grus-icons`)
 
 A program draws every app's icon in one style from the app's own symbol, or, where there is none, filters the app's logo: into dots, or

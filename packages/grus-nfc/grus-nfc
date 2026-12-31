@@ -18,6 +18,9 @@ class Nfc:
     def __init__(self):
         self.system = Gio.bus_get_sync(Gio.BusType.SYSTEM); self.session = Gio.bus_get_sync(Gio.BusType.SESSION)
         self.locked = True; self.note_id = 0; self.uri = None; self.shown = set(); self.pending = {}; self.said = 0; self.fails = 0; self.wait_until = 0
+        src = Gio.SettingsSchemaSource.get_default(); schema = src.lookup('page.grus.Nfc', True) if src else None       # the switch in the pull-down panel
+        self.settings = Gio.Settings.new('page.grus.Nfc') if schema else None
+        if self.settings: self.settings.connect('changed::enabled', lambda *a: self.set_locked(self.locked))
         self.om = Gio.DBusObjectManagerClient.new_for_bus_sync(Gio.BusType.SYSTEM, Gio.DBusObjectManagerClientFlags.NONE, NEARD, '/', None, None, None)
         self.om.connect('object-added', self.on_added); self.om.connect('object-removed', self.on_removed); self.om.connect('notify::name-owner', lambda *a: self.apply())
         self.session.signal_subscribe('org.gnome.ScreenSaver', 'org.gnome.ScreenSaver', 'ActiveChanged', '/org/gnome/ScreenSaver', None, Gio.DBusSignalFlags.NONE, lambda c, s, p, i, n, v: self.set_locked(v.unpack()[0]))
@@ -47,7 +50,7 @@ class Nfc:
     def apply(self):
         for a in self.adapters():
             powered, polling = self.get(a, 'Powered'), self.get(a, 'Polling')
-            if self.locked:
+            if self.locked or (self.settings and not self.settings.get_boolean('enabled')):
                 if polling: self.call(a, 'StopPollLoop')
                 if powered: self.power(a, False)
             else:
@@ -60,7 +63,7 @@ class Nfc:
         if obj.get_interface(TAG):          # a tag without a readable record still gets a word, a moment later
             self.pending[path] = GLib.timeout_add(1500, self.plain_tag, path)
         rec = obj.get_interface(RECORD)
-        if rec and not self.locked: self.record(path, rec)
+        if rec and not self.locked: self.record(path, rec)      # switched off: the reader is off, nothing comes
     def on_removed(self, om, obj):
         path = obj.get_object_path()
         if path in self.pending:            # neard lets go of a card it cannot read at once (bank card, ticket, ID): that is no reason to stay silent
@@ -104,6 +107,8 @@ def status():
     except GLib.Error as e: print('neard does not answer:', e.message); return 1
     ads = [o for o in om.get_objects() if o.get_interface(ADAPTER)]
     if not ads: print('no NFC reader (is the module grus_nfc loaded, does neard run?)'); return 1
+    src = Gio.SettingsSchemaSource.get_default()
+    if src and src.lookup('page.grus.Nfc', True) and not Gio.Settings.new('page.grus.Nfc').get_boolean('enabled'): print('switched off in the pull-down panel')
     for o in ads:
         i = o.get_interface(ADAPTER); p = lambda n: i.get_cached_property(n).unpack()
         print(f'{o.get_object_path().rsplit("/", 1)[1]}: {"on" if p("Powered") else "off"}, {"looking for tags" if p("Polling") else "not looking"}, tags present: {sum(1 for t in om.get_objects() if t.get_interface(TAG))}')

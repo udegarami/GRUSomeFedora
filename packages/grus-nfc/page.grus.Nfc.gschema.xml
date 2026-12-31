@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<schemalist>
+  <schema id="page.grus.Nfc" path="/page/grus/nfc/">
+    <key name="enabled" type="b">
+      <default>true</default>
+      <summary>NFC reader</summary>
+      <description>Whether the phone looks for NFC tags while it is unlocked.</description>
+    </key>
+  </schema>
+</schemalist>

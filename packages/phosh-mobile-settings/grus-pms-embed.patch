@@ -564,7 +564,7 @@
  #define CUSTOM_SOUND_THEME_NAME "__custom"
 --- a/src/ms-topbar-panel.c
 +++ b/src/ms-topbar-panel.c
-@@ -8,13 +8,15 @@
+@@ -8,19 +8,40 @@
  
  #define G_LOG_DOMAIN "ms-topbar-panel"
  
@@ -581,6 +581,138 @@
  
  #define PHOSH_SCHEMA_ID   "sm.puri.phosh"
  #define SHELL_LAYOUT_KEY  "shell-layout"
+ 
+ #define INTERFACE_SCHEMA_ID     "org.gnome.desktop.interface"
+ #define BATTERY_PERCENTAGE_KEY  "show-battery-percentage"
++#define PLUGINS_SCHEMA_ID       "sm.puri.phosh.plugins"
++#define HIDDEN_QS_KEY           "quick-settings-hidden"
++
++/* The quick settings that come with the shell, in its order */
++static const struct {
++  const char *name;
++  const char *title;
++  const char *icon;
++} builtin_quick_settings[] = {
++  { "wwan", N_("Mobile network"), "network-cellular-signal-good-symbolic" },
++  { "wifi", N_("Wi-Fi"), "network-wireless-signal-good-symbolic" },
++  { "bt", N_("Bluetooth"), "bluetooth-active-symbolic" },
++  { "battery", N_("Battery"), "battery-good-symbolic" },
++  { "rotate", N_("Rotation"), "rotation-allowed-symbolic" },
++  { "feedback", N_("Sound and vibration"), "preferences-system-notifications-symbolic" },
++  { "torch", N_("Torch"), "torch-enabled-symbolic" },
++  { "docked", N_("Docked mode"), "computer-symbolic" },
++  { "vpn", N_("VPN"), "network-vpn-symbolic" },
++};
+ 
+ 
+ struct _MsTopbarPanel {
+@@ -32,6 +53,11 @@
+   AdwSwitchRow    *battery_percentage_switch;
+   AdwSwitchRow    *shell_layout_switch;
+   MsPluginListBox *plugins_listbox;
++
++  GSettings           *plugin_settings;
++  AdwPreferencesGroup *builtin_group;
++  AdwSwitchRow        *builtin_rows[G_N_ELEMENTS (builtin_quick_settings)];
++  gboolean             updating;
+ };
+ 
+ G_DEFINE_TYPE (MsTopbarPanel, ms_topbar_panel, MS_TYPE_PANEL)
+@@ -66,6 +92,71 @@
+ }
+ 
+ 
++/* A switch moved: write the list of those that are off */
++static void
++on_builtin_row_changed (MsTopbarPanel *self)
++{
++  g_autoptr (GStrvBuilder) builder = g_strv_builder_new ();
++  g_auto (GStrv) hidden = NULL;
++
++  if (self->updating)
++    return;
++
++  for (int i = 0; i < G_N_ELEMENTS (builtin_quick_settings); i++) {
++    if (!adw_switch_row_get_active (self->builtin_rows[i]))
++      g_strv_builder_add (builder, builtin_quick_settings[i].name);
++  }
++  hidden = g_strv_builder_end (builder);
++  g_settings_set_strv (self->plugin_settings, HIDDEN_QS_KEY, (const char *const *) hidden);
++}
++
++
++static void
++on_hidden_quick_settings_changed (MsTopbarPanel *self)
++{
++  g_auto (GStrv) hidden = g_settings_get_strv (self->plugin_settings, HIDDEN_QS_KEY);
++
++  self->updating = TRUE;
++  for (int i = 0; i < G_N_ELEMENTS (builtin_quick_settings); i++) {
++    adw_switch_row_set_active (self->builtin_rows[i],
++                               !g_strv_contains ((const char *const *) hidden,
++                                                 builtin_quick_settings[i].name));
++  }
++  self->updating = FALSE;
++}
++
++
++/* The shell on this phone may be older than this app: without the key there is nothing to choose */
++static void
++setup_builtin_quick_settings (MsTopbarPanel *self)
++{
++  GSettingsSchemaSource *source = g_settings_schema_source_get_default ();
++  g_autoptr (GSettingsSchema) schema = NULL;
++
++  schema = source ? g_settings_schema_source_lookup (source, PLUGINS_SCHEMA_ID, TRUE) : NULL;
++  if (!schema || !g_settings_schema_has_key (schema, HIDDEN_QS_KEY)) {
++    gtk_widget_set_visible (GTK_WIDGET (self->builtin_group), FALSE);
++    return;
++  }
++
++  self->plugin_settings = g_settings_new_full (schema, NULL, NULL);
++  for (int i = 0; i < G_N_ELEMENTS (builtin_quick_settings); i++) {
++    GtkWidget *row = adw_switch_row_new ();
++
++    adw_preferences_row_set_title (ADW_PREFERENCES_ROW (row),
++                                   g_dgettext (GETTEXT_PACKAGE, builtin_quick_settings[i].title));
++    adw_action_row_add_prefix (ADW_ACTION_ROW (row),
++                               gtk_image_new_from_icon_name (builtin_quick_settings[i].icon));
++    g_signal_connect_swapped (row, "notify::active", G_CALLBACK (on_builtin_row_changed), self);
++    adw_preferences_group_add (self->builtin_group, row);
++    self->builtin_rows[i] = ADW_SWITCH_ROW (row);
++  }
++  g_signal_connect_swapped (self->plugin_settings, "changed::" HIDDEN_QS_KEY,
++                            G_CALLBACK (on_hidden_quick_settings_changed), self);
++  on_hidden_quick_settings_changed (self);
++}
++
++
+ static gboolean
+ ms_topbar_panel_handle_options (MsPanel *panel, GVariant *params)
+ {
+@@ -92,6 +183,7 @@
+ 
+   g_clear_object (&self->settings);
+   g_clear_object (&self->interface_settings);
++  g_clear_object (&self->plugin_settings);
+ 
+   G_OBJECT_CLASS (ms_topbar_panel_parent_class)->finalize (object);
+ }
+@@ -116,6 +208,7 @@
+   gtk_widget_class_bind_template_child (widget_class, MsTopbarPanel, battery_percentage_switch);
+   gtk_widget_class_bind_template_child (widget_class, MsTopbarPanel, shell_layout_switch);
+   gtk_widget_class_bind_template_child (widget_class, MsTopbarPanel, plugins_listbox);
++  gtk_widget_class_bind_template_child (widget_class, MsTopbarPanel, builtin_group);
+ 
+   gtk_widget_class_bind_template_callback (widget_class, on_shell_layout_switch_row_activated);
+ }
+@@ -138,4 +231,6 @@
+ 
+   g_settings_bind (self->interface_settings, BATTERY_PERCENTAGE_KEY,
+                    self->battery_percentage_switch, "active", G_SETTINGS_BIND_DEFAULT);
++
++  setup_builtin_quick_settings (self);
+ }
 --- a/src/ms-updates-panel.c
 +++ b/src/ms-updates-panel.c
 @@ -14,7 +14,7 @@
@@ -820,6 +952,25 @@
    <requires lib="gtk" version="4.0"/>
    <template class="MsTopbarPanel" parent="MsPanel">
      <child>
+@@ -30,9 +30,16 @@
+             </child>
+ 
+             <child>
+-              <object class="AdwPreferencesGroup">
++              <object class="AdwPreferencesGroup" id="builtin_group">
+                 <property name="title" translatable="yes">Quick Settings</property>
+-                <property name="description" translatable="yes">Organize your additional Quick Settings</property>
++                <property name="description" translatable="yes">Choose what the panel you pull down from the top shows. Some only appear when the phone has the part for it.</property>
++              </object>
++            </child>
++
++            <child>
++              <object class="AdwPreferencesGroup">
++                <property name="title" translatable="yes">More Quick Settings</property>
++                <property name="description" translatable="yes">Add, remove and sort the additional Quick Settings</property>
+                 <child>
+                   <object class="MsPluginListBox" id="plugins_listbox">
+                     <property name="plugin-type">quick-setting</property>
 --- a/src/ui/ms-updates-panel.ui
 +++ b/src/ui/ms-updates-panel.ui
 @@ -1,5 +1,5 @@
