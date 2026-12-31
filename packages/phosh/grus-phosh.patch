@@ -8547,9 +8547,298 @@
  void                         phosh_layout_manager_get_box_shifts       (PhoshLayoutManager *self,
                                                                          guint *network_shift,
                                                                          guint *indicators_shift,
+--- a/src/lockscreen-bg.c
++++ b/src/lockscreen-bg.c
+@@ -35,9 +35,163 @@
+ 
+   gboolean              configured;
+   gboolean              use_background;
++
++  /* The picture's foreground, to paint over the clock ("depth effect") */
++  cairo_surface_t      *depth;
++  int                   depth_scale;
++  int                   depth_y;    /* first row of the cut-out, device pixels */
++  int                   depth_top;  /* highest point of the foreground, logical pixels, -1: none */
+ };
+ G_DEFINE_TYPE (PhoshLockscreenBg, phosh_lockscreen_bg, PHOSH_TYPE_LAYER_SURFACE)
+ 
++enum {
++  DEPTH_CHANGED,
++  N_SIGNALS
++};
++static guint signals[N_SIGNALS] = { 0 };
++
++/* A grey picture next to the wallpaper, white where the foreground is: beach.jpg → beach.depth.png */
++#define DEPTH_SUFFIX ".depth.png"
++/* How much of the foreground below its highest point is kept, logical pixels */
++#define DEPTH_ROWS 200
++/* The clock has to fit above the foreground and the rest of the lock screen below it */
++#define DEPTH_MIN_TOP 150
++#define DEPTH_MIN_BELOW 150
++
++
++static GdkPixbuf *
++load_depth_mask (PhoshLockscreenBg *self, int width, int height)
++{
++  g_autoptr (GdkPixbuf) mask = NULL;
++  g_autoptr (GError) err = NULL;
++  g_autofree char *path = NULL;
++  g_autofree char *mask_path = NULL;
++  GdkPixbuf *src;
++  GFile *file;
++  char *dot, *slash;
++  gint64 mw, mh, sw, sh;
++
++  file = phosh_background_image_get_file (self->bg_image);
++  path = file ? g_file_get_path (file) : NULL;
++  if (!path)
++    return NULL;
++
++  dot = strrchr (path, '.');
++  slash = strrchr (path, '/');
++  if (dot && (!slash || dot > slash + 1))
++    *dot = '\0';
++  mask_path = g_strconcat (path, DEPTH_SUFFIX, NULL);
++  if (!g_file_test (mask_path, G_FILE_TEST_IS_REGULAR))
++    return NULL;
++
++  mask = gdk_pixbuf_new_from_file (mask_path, &err);
++  if (!mask) {
++    g_warning ("Failed to load '%s': %s", mask_path, err->message);
++    return NULL;
++  }
++
++  /* Only a cut-out of the picture's own shape lands on the right place */
++  src = phosh_background_image_get_pixbuf (self->bg_image);
++  mw = gdk_pixbuf_get_width (mask);
++  mh = gdk_pixbuf_get_height (mask);
++  sw = gdk_pixbuf_get_width (src);
++  sh = gdk_pixbuf_get_height (src);
++  if (ABS (mw * sh - mh * sw) * 100 > mh * sw) {
++    g_warning ("'%s' has another shape than the wallpaper, ignored", mask_path);
++    return NULL;
++  }
++
++  return phosh_utils_pixbuf_scale_to_min (mask, width, height);
++}
++
++
++static void
++update_depth (PhoshLockscreenBg *self, int scale)
++{
++  g_autoptr (GdkPixbuf) mask = NULL;
++  int old_top = self->depth_top;
++  int width, height, top = -1, rows, first;
++  int m_stride, m_chan, p_stride, p_chan, d_stride;
++  const guchar *m_pix, *p_pix;
++  guchar *d_pix;
++
++  g_clear_pointer (&self->depth, cairo_surface_destroy);
++  self->depth_top = -1;
++
++  if (!self->pixbuf || !self->bg_image)
++    goto out;
++
++  width = gdk_pixbuf_get_width (self->pixbuf);
++  height = gdk_pixbuf_get_height (self->pixbuf);
++  mask = load_depth_mask (self, width, height);
++  if (!mask)
++    goto out;
++
++  m_pix = gdk_pixbuf_read_pixels (mask);
++  m_stride = gdk_pixbuf_get_rowstride (mask);
++  m_chan = gdk_pixbuf_get_n_channels (mask);
++
++  /* The highest point of the foreground, specks and the picture's rim left out */
++  for (int y = 0; y < height && top < 0; y++) {
++    const guchar *row = m_pix + y * m_stride;
++    int n = 0;
++
++    for (int x = width * 15 / 100; x < width * 85 / 100; x++) {
++      n = row[x * m_chan] > 127 ? n + 1 : 0;
++      if (n >= 4 * scale) {
++        top = y;
++        break;
++      }
++    }
++  }
++
++  if (top < DEPTH_MIN_TOP * scale || top > height - DEPTH_MIN_BELOW * scale) {
++    g_debug ("Foreground at row %d of %d: no place for the clock", top, height);
++    goto out;
++  }
++
++  first = MAX (0, top - 2 * scale);
++  rows = MIN (height - first, DEPTH_ROWS * scale);
++  self->depth = cairo_image_surface_create (CAIRO_FORMAT_ARGB32, width, rows);
++  if (cairo_surface_status (self->depth) != CAIRO_STATUS_SUCCESS) {
++    g_clear_pointer (&self->depth, cairo_surface_destroy);
++    goto out;
++  }
++
++  p_pix = gdk_pixbuf_read_pixels (self->pixbuf);
++  p_stride = gdk_pixbuf_get_rowstride (self->pixbuf);
++  p_chan = gdk_pixbuf_get_n_channels (self->pixbuf);
++  cairo_surface_flush (self->depth);
++  d_pix = cairo_image_surface_get_data (self->depth);
++  d_stride = cairo_image_surface_get_stride (self->depth);
++
++  for (int y = 0; y < rows; y++) {
++    const guchar *m = m_pix + (first + y) * m_stride;
++    const guchar *p = p_pix + (first + y) * p_stride;
++    guint32 *d = (guint32 *) (d_pix + y * d_stride);
++
++    for (int x = 0; x < width; x++, m += m_chan, p += p_chan) {
++      guint a = m[0];
++
++      if (a == 0)
++        d[x] = 0;
++      else
++        d[x] = (a << 24) | ((p[0] * a / 255) << 16) | ((p[1] * a / 255) << 8) | (p[2] * a / 255);
++    }
++  }
++  cairo_surface_mark_dirty (self->depth);
++  cairo_surface_set_device_scale (self->depth, scale, scale);
++
++  self->depth_scale = scale;
++  self->depth_y = first;
++  self->depth_top = top / scale;
++  g_debug ("Foreground of the lock screen picture starts at %d", self->depth_top);
++
++ out:
++  if (old_top != self->depth_top)
++    g_signal_emit (self, signals[DEPTH_CHANGED], 0);
++}
++
+ 
+ static void
+ update_image (PhoshLockscreenBg *self)
+@@ -62,6 +216,7 @@
+     GdkPixbuf *pixbuf = phosh_background_image_get_pixbuf (self->bg_image);
+     self->pixbuf = phosh_utils_pixbuf_scale_to_min (pixbuf, width * scale, height * scale);
+   }
++  update_depth (self, scale);
+ 
+   gtk_widget_queue_draw (GTK_WIDGET (self));
+ }
+@@ -121,6 +276,8 @@
+ 
+   self->use_background = !phosh_style_manager_is_high_contrast (style_manager);
+   gtk_widget_queue_draw (GTK_WIDGET (self));
++  if (self->depth)
++    g_signal_emit (self, signals[DEPTH_CHANGED], 0);
+ }
+ 
+ 
+@@ -131,6 +288,7 @@
+ 
+   g_clear_object (&self->bg_image);
+   g_clear_object (&self->pixbuf);
++  g_clear_pointer (&self->depth, cairo_surface_destroy);
+ 
+   G_OBJECT_CLASS (phosh_lockscreen_bg_parent_class)->finalize (object);
+ }
+@@ -150,6 +308,15 @@
+   layer_surface_class->configured = phosh_lockscreen_bg_configured;
+ 
+   gtk_widget_class_set_css_name (widget_class, "phosh-lockscreen-bg");
++
++  /**
++   * PhoshLockscreenBg::depth-changed:
++   *
++   * The picture's foreground appeared, moved or went away
++   */
++  signals[DEPTH_CHANGED] = g_signal_new ("depth-changed",
++                                         G_TYPE_FROM_CLASS (klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL,
++                                         NULL, G_TYPE_NONE, 0);
+ }
+ 
+ 
+@@ -158,6 +325,8 @@
+ {
+   PhoshStyleManager *style_manager;
+ 
++  self->depth_top = -1;
++
+   style_manager = phosh_shell_get_style_manager (phosh_shell_get_default ());
+   self->use_background = !phosh_style_manager_is_high_contrast (style_manager);
+   g_signal_connect_object (style_manager,
+@@ -198,3 +367,42 @@
+   g_set_object (&self->bg_image, image);
+   update_image (self);
+ }
++
++
++/**
++ * phosh_lockscreen_bg_get_depth_top:
++ * @self: The lockscreen background
++ *
++ * Returns: The highest point of the picture's foreground in logical pixels from the top,
++ *   or -1 if the picture has no foreground cut-out (or backgrounds are off).
++ */
++int
++phosh_lockscreen_bg_get_depth_top (PhoshLockscreenBg *self)
++{
++  g_return_val_if_fail (PHOSH_IS_LOCKSCREEN_BG (self), -1);
++
++  if (!self->depth || !self->use_background)
++    return -1;
++
++  return self->depth_top;
++}
++
++/**
++ * phosh_lockscreen_bg_draw_depth:
++ * @self: The lockscreen background
++ * @cr: A cairo context with its origin at the top left corner of the screen
++ *
++ * Paints the picture's foreground, so that what was drawn before seems to stand behind it.
++ * The caller sets the clip.
++ */
++void
++phosh_lockscreen_bg_draw_depth (PhoshLockscreenBg *self, cairo_t *cr)
++{
++  g_return_if_fail (PHOSH_IS_LOCKSCREEN_BG (self));
++
++  if (!self->depth || !self->use_background)
++    return;
++
++  cairo_set_source_surface (cr, self->depth, 0, self->depth_y / (double) self->depth_scale);
++  cairo_paint (cr);
++}
+--- a/src/lockscreen-bg.h
++++ b/src/lockscreen-bg.h
+@@ -22,5 +22,8 @@
+                                                  struct wl_output           *wl_output);
+ void                    phosh_lockscreen_bg_set_image (PhoshLockscreenBg    *self,
+                                                        PhoshBackgroundImage *image);
++int                     phosh_lockscreen_bg_get_depth_top (PhoshLockscreenBg *self);
++void                    phosh_lockscreen_bg_draw_depth (PhoshLockscreenBg *self,
++                                                        cairo_t           *cr);
+ 
+ G_END_DECLS
 --- a/src/lockscreen.c
 +++ b/src/lockscreen.c
-@@ -96,11 +96,13 @@
+@@ -36,6 +36,10 @@
+ 
+ #define LOCKSCREEN_IDLE_SECONDS 5
+ #define LOCKSCREEN_SMALL_DATE_AND_TIME_CLASS "p-small"
++/* The clock stands behind the foreground of the picture */
++#define LOCKSCREEN_DEPTH_CLASS "p-depth"
++/* How much of the digits' height the foreground's highest point may cover */
++#define LOCKSCREEN_DEPTH_OVERLAP 0.42
+ 
+ #define LOCKSCREEN_SMALL_DISPLAY 700
+ 
+@@ -84,6 +88,7 @@
+   GtkListBox         *list_calls;
+   GtkWidget          *lbl_clock;
+   GtkWidget          *lbl_date;
++  GtkWidget          *sw_notifications;
+   GtkWidget          *list_notifications;
+   GtkRevealer        *rev_call_notifications;
+   GtkRevealer        *rev_media_player;
+@@ -96,11 +101,13 @@
    GtkWidget          *keypad_revealer;
    GtkWidget          *keypad;
    GtkWidget          *entry_pin;
@@ -8563,7 +8852,15 @@
    gint64 last_input;
    PhoshAuth          *auth;
    GSettings          *lockscreen_settings;
-@@ -322,6 +324,9 @@
+@@ -125,6 +132,7 @@
+   char *active;              /* opaque handle to the active call */
+ 
+   PhoshLockscreenBg *background;
++  gboolean           depth;
+ } PhoshLockscreenPrivate;
+ 
+ G_DEFINE_TYPE_WITH_PRIVATE (PhoshLockscreen, phosh_lockscreen, PHOSH_TYPE_LAYER_SURFACE)
+@@ -322,6 +330,9 @@
  static gboolean
  finish_shake_entry (PhoshLockscreen *self)
  {
@@ -8573,7 +8870,7 @@
    clear_input (self, TRUE);
    gtk_widget_set_sensitive (GTK_WIDGET (self), TRUE);
    return G_SOURCE_REMOVE;
-@@ -355,6 +360,7 @@
+@@ -355,6 +366,7 @@
    }
  
    gtk_entry_set_alignment (GTK_ENTRY (priv->entry_pin), pos);
@@ -8581,7 +8878,7 @@
    return TRUE;
  }
  
-@@ -453,11 +459,98 @@
+@@ -453,11 +465,98 @@
  }
  
  
@@ -8680,7 +8977,7 @@
  
    g_assert (PHOSH_IS_LOCKSCREEN (self));
    priv = phosh_lockscreen_get_instance_private (self);
-@@ -466,6 +559,15 @@
+@@ -466,6 +565,15 @@
    length = gtk_entry_get_text_length (GTK_ENTRY (priv->entry_pin));
  
    gtk_widget_set_sensitive (priv->btn_submit, length != 0);
@@ -8696,7 +8993,159 @@
  }
  
  
-@@ -936,6 +1038,10 @@
+@@ -571,6 +679,10 @@
+ {
+   PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
+   g_clear_handle_id (&priv->idle_timer, g_source_remove);
++
++  /* The clock leaves, the picture's foreground stays where it is */
++  if (priv->depth)
++    gtk_widget_queue_draw (priv->lbl_clock);
+ }
+ 
+ static void
+@@ -829,6 +941,125 @@
+ }
+ 
+ 
++/*
++ * The date and time box sits in the middle of the page. With a picture that has a
++ * foreground it is moved so that the digits stand as deep behind it as wanted.
++ * (Done by allocating the box once more: asking for a new layout from here gets lost.)
++ */
++static void
++on_box_info_size_allocate (PhoshLockscreen *self, GtkAllocation *allocation, GtkWidget *box_info)
++{
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++  g_autoptr (GList) children = NULL;
++  PangoLayout *layout;
++  PangoRectangle ink;
++  GtkAllocation clock, box;
++  int top, lx, ly, y, baseline, want, err, limit;
++
++  if (!priv->depth)
++    return;
++
++  top = phosh_lockscreen_bg_get_depth_top (priv->background);
++  if (top < 0)
++    return;
++
++  /* The place while the page is at rest, not while it slides away */
++  if (!gtk_widget_translate_coordinates (priv->lbl_clock, GTK_WIDGET (priv->deck), 0, 0, NULL, &y))
++    return;
++
++  layout = gtk_label_get_layout (GTK_LABEL (priv->lbl_clock));
++  gtk_label_get_layout_offsets (GTK_LABEL (priv->lbl_clock), &lx, &ly);
++  gtk_widget_get_allocation (priv->lbl_clock, &clock);
++  pango_layout_get_pixel_extents (layout, &ink, NULL);
++  baseline = y + (ly - clock.y) + PANGO_PIXELS (pango_layout_get_baseline (layout));
++  want = top + (int) (ink.height * LOCKSCREEN_DEPTH_OVERLAP + 0.5);
++  err = want - baseline;
++  if (err == 0)
++    return;
++
++  gtk_widget_get_allocation (priv->box_datetime, &box);
++  box.y += err;
++
++  /* Notifications make the box tall: it ends at the page's top and above the unlock hint */
++  if (box.y < allocation->y) {
++    box.height -= allocation->y - box.y;
++    box.y = allocation->y;
++  }
++  limit = allocation->y + allocation->height;
++  children = gtk_container_get_children (GTK_CONTAINER (box_info));
++  for (GList *l = children; l; l = l->next) {
++    GtkAllocation other;
++
++    if (l->data == priv->box_datetime || !gtk_widget_get_visible (l->data))
++      continue;
++    gtk_widget_get_allocation (l->data, &other);
++    if (other.y > box.y)
++      limit = MIN (limit, other.y);
++  }
++  if (box.y + box.height > limit)
++    box.height = limit - box.y;
++  if (box.height < 1)
++    return;
++
++  gtk_widget_size_allocate (priv->box_datetime, &box);
++}
++
++
++static gboolean
++on_clock_draw_after (PhoshLockscreen *self, cairo_t *cr, GtkWidget *label)
++{
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++  double x = 0.0, y = 0.0, shift;
++
++  if (!priv->depth)
++    return GDK_EVENT_PROPAGATE;
++
++  /* Where on the page the label is being painted, and how far the page has slid up by now */
++  cairo_user_to_device (cr, &x, &y);
++  shift = hdy_carousel_get_position (HDY_CAROUSEL (priv->carousel)) *
++    gtk_widget_get_allocated_height (priv->carousel);
++  cairo_save (cr);
++  cairo_translate (cr, -x, shift - y);
++  phosh_lockscreen_bg_draw_depth (priv->background, cr);
++  cairo_restore (cr);
++
++  return GDK_EVENT_PROPAGATE;
++}
++
++
++static void
++on_depth_changed (PhoshLockscreen *self)
++{
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++  int top = phosh_lockscreen_bg_get_depth_top (priv->background);
++  gboolean depth = top >= 0;
++  GtkBox *box = GTK_BOX (priv->box_datetime);
++
++  if (depth) {
++    int height = phosh_layer_surface_get_configured_height (PHOSH_LAYER_SURFACE (self));
++
++    /* The clock's foot is hidden: the date goes above it, and with the foreground
++     * low on the screen the notifications too */
++    gtk_box_reorder_child (box, priv->lbl_clock, 2);
++    gtk_box_reorder_child (box, priv->lbl_date, 0);
++    gtk_box_reorder_child (box, priv->sw_notifications, top > height / 2 ? 0 : 2);
++  } else {
++    gtk_box_reorder_child (box, priv->lbl_clock, 0);
++    gtk_box_reorder_child (box, priv->lbl_date, 1);
++    gtk_box_reorder_child (box, priv->sw_notifications, 2);
++  }
++
++  if (depth != priv->depth) {
++    priv->depth = depth;
++    phosh_util_toggle_style_class (priv->box_datetime, LOCKSCREEN_DEPTH_CLASS, depth);
++    gtk_widget_set_margin_bottom (priv->box_datetime, depth ? 0 : 16);
++  }
++
++  gtk_widget_queue_resize (priv->box_info);
++  gtk_widget_queue_draw (priv->lbl_clock);
++}
++
++
+ static void
+ phosh_lockscreen_add_background (PhoshLockscreen *self)
+ {
+@@ -840,6 +1071,14 @@
+   priv->background = phosh_lockscreen_bg_new (phosh_wayland_get_zwlr_layer_shell_v1 (wl),
+                                               wl_output);
+   g_object_bind_property (self, "visible", priv->background, "visible", G_BINDING_SYNC_CREATE);
++
++  g_signal_connect_object (priv->background, "depth-changed",
++                           G_CALLBACK (on_depth_changed), self, G_CONNECT_SWAPPED);
++  g_signal_connect_object (priv->box_info, "size-allocate",
++                           G_CALLBACK (on_box_info_size_allocate), self, G_CONNECT_SWAPPED);
++  g_signal_connect_object (priv->lbl_clock, "draw",
++                           G_CALLBACK (on_clock_draw_after), self,
++                           G_CONNECT_SWAPPED | G_CONNECT_AFTER);
+ }
+ 
+ 
+@@ -936,6 +1175,10 @@
    g_settings_bind (priv->lockscreen_settings, "shuffle-keypad",
                     priv->keypad, "shuffle",
                     G_SETTINGS_BIND_GET);
@@ -8707,7 +9156,7 @@
    g_settings_bind (priv->lockscreen_settings, "require-unlock",
                     self, "require-unlock",
                     G_SETTINGS_BIND_GET);
-@@ -983,6 +1089,7 @@
+@@ -983,6 +1226,7 @@
  
    g_clear_object (&priv->notification_settings);
    g_clear_handle_id (&priv->idle_timer, g_source_remove);
@@ -8715,7 +9164,7 @@
    g_clear_object (&priv->calls_manager);
    g_clear_pointer (&priv->active, g_free);
    g_clear_object (&priv->lockscreen_settings);
-@@ -1157,6 +1264,8 @@
+@@ -1157,6 +1401,8 @@
    gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen, keypad);
    gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen, keypad_revealer);
    gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen, entry_pin);
@@ -8724,7 +9173,15 @@
    gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen, lbl_unlock_status);
    gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen,
                                                  long_press_del_gesture);
-@@ -1365,6 +1474,7 @@
+@@ -1174,6 +1420,7 @@
+   gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen, box_datetime);
+   gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen, lbl_clock);
+   gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen, lbl_date);
++  gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen, sw_notifications);
+   gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen, list_calls);
+   gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen, list_notifications);
+   gtk_widget_class_bind_template_child_private (widget_class, PhoshLockscreen,
+@@ -1365,6 +1612,7 @@
  
    g_return_if_fail (PHOSH_IS_LOCKSCREEN (self));
    priv = phosh_lockscreen_get_instance_private (self);
@@ -12362,7 +12819,27 @@
    transition: 200ms ease;
  }
  .p-small #phosh-lockscreen-date {
-@@ -548,19 +1436,48 @@
+@@ -506,6 +1394,19 @@
+   transition: 200ms ease;
+ }
+ 
++/* The clock stands behind the foreground of the picture: large, the date above it */
++.p-depth #phosh-lockscreen-clock,
++.p-depth.p-small #phosh-lockscreen-clock {
++  font-size: 104px;
++  padding-top: 0;
++  margin: 0;
++}
++.p-depth #phosh-lockscreen-date,
++.p-depth.p-small #phosh-lockscreen-date {
++  font-size: 17px;
++  margin: 0;
++}
++
+ /* Lockscreen Arrow */
+ .phosh-lockscreen-arrow {
+   transition: 400ms linear;
+@@ -548,19 +1449,48 @@
  
  /* Lockscreen keypad */
  phosh-keypad label.digit {
@@ -12418,7 +12895,7 @@
  phosh-keypad image {
    -gtk-icon-shadow: 1px 1px 1.1px rgba(0, 0, 0, 0.6);
  }
-@@ -572,10 +1489,10 @@
+@@ -572,10 +1502,10 @@
  }
  
  phosh-keypad button:active,
@@ -12433,7 +12910,7 @@
  }
  
  phosh-lockscreen button.pin-submit,
-@@ -685,6 +1602,90 @@
+@@ -685,6 +1615,90 @@
    font-size: 120%;
  }
  
@@ -12524,7 +13001,7 @@
  .phosh-end-session-dialog .phosh-end-session-subtitle {
    font-feature-settings: "tnum";
  }
-@@ -1049,6 +2050,22 @@
+@@ -1049,6 +2063,22 @@
    border-radius: 2px;
  }
  
@@ -12547,7 +13024,7 @@
  /*
   * Splash
   */
-@@ -1218,7 +2235,6 @@
+@@ -1218,7 +2248,6 @@
  /* FIXME: an override to prevent double highlighting on some buttons */
  phosh-quick-setting button:focus,
  phosh-app-grid-button button:hover,
@@ -12555,7 +13032,7 @@
  phosh-media-player button:hover {
    background: none;
  }
-@@ -1301,3 +2317,114 @@
+@@ -1301,3 +2330,114 @@
  calendar:selected {
    background-color: @theme_selected_bg_color;
  }

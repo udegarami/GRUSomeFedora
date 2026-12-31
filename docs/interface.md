@@ -27,6 +27,11 @@ wallpaper, a clock and widgets, and the apps one swipe away.
 * The top bar reads like the one of other phones (`top-panel.c`, `top-panel.ui`): the time first, then one small icon per app that has
   notifications; on the right the state icons with Bluetooth, Wi-Fi, mobile network and the battery last. Where the display has a notch in the
   middle, a spacer of the notch's width keeps that place free (`layout-manager.c`).
+* The lock screen clock can stand behind the foreground of the wallpaper, as on other phones (`lockscreen-bg.c`, `lockscreen.c`): when
+  a cut-out lies next to the picture (`beach.jpg` → `beach.depth.png`, a grey picture, white where the foreground is), the clock is
+  moved so that the highest point of the foreground covers the foot of the digits, the date goes above it, and the foreground is painted
+  over the clock. While the page slides up to the keypad the clock rises out and the foreground stays. Without a cut-out nothing
+  changes. `tools/depth-mask/grus-depth-mask PICTURE` makes a cut-out for pictures with sky above a skyline.
 
 ## Display server (package `phoc`)
 

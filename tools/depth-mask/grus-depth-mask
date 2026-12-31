@@ -1,0 +1,114 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""grus-depth-mask PICTURE [OUT.depth.png]
+
+Makes the cut-out that lets the lock screen clock stand behind the foreground of a
+wallpaper: a grey picture of the wallpaper's size, white where the foreground is.
+Phosh (grus build) looks for it next to the wallpaper: beach.jpg -> beach.depth.png.
+
+Works for pictures with sky above a skyline (hills, trees, buildings, the sea).
+The sky is everything that can be reached from the top edge without crossing a hard
+step in colour, so sunsets, haze and soft clouds are fine; a picture without a clear
+skyline is refused (exit code 1, nothing written). Look at the result (--check)
+before using it: a hazy horizon can let the sky "leak" into the sea.
+
+Needs python3-numpy and python3-pillow. Options: --top F (where to start looking,
+fraction of the height, default 0.3), --step N (how hard a step in colour stops
+the sky, default 7; lower = stops earlier), --check OUT.jpg (the picture with the skyline
+drawn in, to look at).
+"""
+import sys
+import numpy as np
+from PIL import Image, ImageFilter
+
+
+def skyline(im, start, step=7):
+    """For each column the row where the sky ends, or the picture's height.
+
+    The sky is what can be reached from the top edge without crossing a hard
+    step in colour: haze and soft clouds let it through, a skyline does not."""
+    w, h = im.size
+    f = max(1, w // 270)
+    small = im.resize((w // f, h // f), Image.BOX).filter(ImageFilter.GaussianBlur(1))
+    a = np.asarray(small).astype(np.int16)
+    sh, sw = a.shape[:2]
+    down = np.abs(a[1:] - a[:-1]).max(axis=2) < step          # from the row above
+    side = np.abs(a[:, 1:] - a[:, :-1]).max(axis=2) < step    # from the left neighbour
+    reach = np.zeros((sh, sw), bool)
+    row = np.ones(sw, bool)
+    reach[0] = row
+    for y in range(1, sh):
+        row = row & down[y - 1]
+        for _ in range(sw):                                    # along the row, both ways
+            more = row.copy()
+            more[1:] |= row[:-1] & side[y]
+            more[:-1] |= row[1:] & side[y]
+            if (more == row).all():
+                break
+            row = more
+        reach[y] = row
+        if not row.any():
+            break
+    # below the lowest piece of sky everything is foreground; thin leaks don't count
+    k = 5
+    pad = np.pad(reach, ((0, 0), (k // 2, k // 2)), mode='edge')
+    wide = np.lib.stride_tricks.sliding_window_view(pad, k, axis=1).min(axis=2)
+    rows = np.arange(sh)[:, None]
+    low = np.where(wide, rows, -1).max(axis=0) + 1             # first foreground row
+    ridge = np.where(low >= sh - 1, h, low * f)
+    ridge = np.where(ridge < start, start, ridge)
+    ridge = np.interp(np.arange(w), (np.arange(sw) + .5) * f, ridge).astype(int)
+    k = max(5, (w // 150) | 1)                                 # stray columns
+    pad = np.pad(ridge, k // 2, mode='edge')
+    return np.median(np.lib.stride_tricks.sliding_window_view(pad, k), axis=1).astype(int)
+
+
+def main(argv):
+    args, opts, i = [], {}, 0
+    while i < len(argv):
+        if argv[i].startswith('--') and i + 1 < len(argv):
+            opts[argv[i]] = argv[i + 1]
+            i += 2
+        else:
+            args.append(argv[i])
+            i += 1
+    if not args or args[0].startswith('-'):
+        print(__doc__)
+        return 2
+    src = args[0]
+    out = args[1] if len(args) > 1 else src.rsplit('.', 1)[0] + '.depth.png'
+    im = Image.open(src).convert('RGB')
+    a = np.asarray(im)
+    h, w = a.shape[:2]
+    start = int(h * float(opts.get('--top', .3)))
+    ridge = skyline(im, start, int(opts.get('--step', 7)))
+
+    mid = ridge[w * 15 // 100:w * 85 // 100]
+    found = mid < h
+    why = None
+    if found.mean() < .6:
+        why = 'no skyline found in %d %% of the picture' % round(100 - 100 * found.mean())
+    elif (mid[found] <= start + 2).mean() > .3:
+        why = 'the foreground starts above the place where the search starts (try --top)'
+    else:
+        top = int(mid[found].min())
+        if top > h * .82:
+            why = 'the skyline is too low for a clock (%d %% down)' % round(100 * top / h)
+    if why:
+        print('%s: %s' % (src, why))
+        return 1
+
+    m = (np.arange(h)[:, None] >= ridge[None, :]).astype(np.uint8) * 255
+    Image.fromarray(m, 'L').filter(ImageFilter.GaussianBlur(1.3)).save(out, optimize=True)
+    if '--check' in opts:
+        chk = a.copy()
+        cols = np.arange(w)
+        for d in range(-2, 3):
+            chk[np.clip(ridge + d, 0, h - 1), cols] = (255, 0, 255)
+        Image.fromarray(chk).save(opts['--check'], quality=80)
+    print('%s: skyline from %d to %d of %d -> %s' % (src, mid[found].min(), mid[found].max(), h, out))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
