@@ -22,6 +22,7 @@ Every part keeps the licence of the project it belongs to. Files say so in their
 | `packages/newpipe-back/jni.h` | Apache-2.0, © The Android Open Source Project |
 | `packages/grus-back/*.xml` | the licences named in the files (Wayland protocol descriptions) |
 | `packages/q6voiced` | MIT, from postmarketOS |
+| `packages/showtime` | GPL-3.0-or-later, like the program |
 | `packages/rbw` | MIT, like the project |
 | `packages/grus-icons` | GPL-3.0-or-later; the symbols of WhatsApp, Signal, Bitwarden and NewPipe are from Simple Icons (CC0-1.0) and trademarks of their owners |
 | `packages/grus-dots-fonts` | OFL-1.1; changed version of Doto, © The Doto Project Authors |

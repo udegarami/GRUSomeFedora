@@ -1,0 +1,108 @@
+--- a/showtime/main.py
++++ b/showtime/main.py
+@@ -189,7 +189,16 @@
+     def do_open(self, gfiles: Sequence[Gio.File], _n_files: int, _hint: str) -> None:  # pyright: ignore[reportIncompatibleMethodOverride]
+         """Open the given files."""
+         for gfile in gfiles:
+-            self.do_activate(gfile)
++            # One window: a phone shows one at a time, and its video decoder does not
++            # manage a second playback. A second tap must not start the video twice.
++            for win in self.get_windows():
++                if isinstance(win, Window):  # pyright: ignore[reportAttributeAccessIssue]
++                    if not win.shows(gfile):
++                        win.play_video(gfile)
++                    win.present()
++                    break
++            else:
++                self.do_activate(gfile)
+ 
+     def do_handle_local_options(self, options: GLib.VariantDict) -> int:
+         """Handle local command line arguments."""
+--- a/showtime/mpris.py
++++ b/showtime/mpris.py
+@@ -329,12 +329,11 @@
+         if not self.win:
+             return
+ 
+-        volume = self.win.pipeline.get_volume(GstAudio.StreamVolumeFormat.CUBIC)  # pyright: ignore[reportAttributeAccessIssue]
+ 
+         self._properties_changed(
+             MPRIS.MEDIA_PLAYER2_PLAYER_IFACE,
+             {
+-                "Volume": GLib.Variant("d", volume),
++                "Volume": GLib.Variant("d", self.win.volume),
+             },
+             [],
+         )
+@@ -473,7 +472,8 @@
+ 
+         if interface_name == MPRIS.MEDIA_PLAYER2_PLAYER_IFACE:
+             position_usecond = int(self.play.get_position() / 1e3) if self.play else 0
+-            volume = self.play.get_volume() if self.play else 0.0
++            # Not from the pipeline: this would block while a video is loading
++            volume = self.win.volume if self.win else 0.0
+             can_play = (self.play.get_uri() is not None) if self.play else False
+             return {
+                 "PlaybackStatus": GLib.Variant("s", self._get_playback_status()),
+--- a/showtime/widgets/window.py
++++ b/showtime/widgets/window.py
+@@ -128,6 +128,10 @@
+     stopped: bool = True
+     buffering: bool = False
+ 
++    # Whether the sinks are set up. Until then the volume must not be asked for on the
++    # main thread: playbin holds a lock while gtk4paintablesink waits for this thread.
++    _ready: bool = False
++
+     volume = GObject.Property(type=float)
+ 
+     media_info_updated = GObject.Signal(name="media-info-updated")
+@@ -344,8 +348,11 @@
+         self.placeholder_stack.props.visible_child = self.error_status_page
+         self.select_subtitles(0)
+         self.select_language(0)
+-        self.rate = "1.0"
++        # Setting the rate makes GstPlay seek once more when the video is loaded
++        if self.play.props.rate != 1.0:
++            self.rate = "1.0"
+ 
++        self._ready = False
+         self.play.props.uri = uri
+         self.pause()
+         self._on_motion()
+@@ -356,6 +363,14 @@
+         if action := lookup_action(self, "show-in-files"):
+             action.props.enabled = True
+ 
++    def shows(self, gfile: Gio.File) -> bool:
++        """Check whether the window is playing or loading the given `GFile`."""
++        return (
++            self._playing_gfile is not None
++            and self._playing_gfile.equal(gfile)
++            and self.stack.props.visible_child == self.video_page
++        )
++
+     def unpause(self) -> None:
+         """Start playing the current video."""
+         self._hide_overlay(self.restore_breakpoint_bin)
+@@ -730,6 +745,10 @@
+         self._buffering_source.remove()
+         self._hide_overlay(self.spinner)
+ 
++        was_ready, self._ready = self._ready, state != GstPlay.PlayState.STOPPED
++        if self._ready and not was_ready:
++            self._on_volume_changed(None)
++
+         match state:
+             case GstPlay.PlayState.PAUSED:
+                 self.paused = True
+@@ -790,6 +809,9 @@
+         self.emit("media-info-updated")
+ 
+     def _on_volume_changed(self, _obj) -> None:
++        if not self._ready:
++            return  # Asked for as soon as playback is set up
++
+         vol = self.pipeline.get_volume(GstAudio.StreamVolumeFormat.CUBIC)  # pyright: ignore[reportAttributeAccessIssue]
+ 
+         if self._prev_volume == vol:

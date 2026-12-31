@@ -12,7 +12,8 @@ Each folder is one package with its spec file. The ones that change a Fedora pac
 | `stevia` | the on-screen keyboard: words, corrections and gliding in several languages at once, learning, Japanese, a key that fills in logins |
 | `libadwaita` | the back key closes the top dialog or goes back one page, wherever the focus is |
 | `libcamera` | see [its README](libcamera/README.md) |
-| `callaudiod`, `q6voiced` | sound of phone calls |
+| `callaudiod`, `q6voiced` | sound of phone calls; follows a change between earpiece and loudspeaker during the call |
+| `showtime` | Fedora's video player: no hang when a video is tapped twice, one window (apply the patch to Fedora's source package) |
 | `libssc`, `iio-sensor-proxy`, `hexagonrpc` | motion, light and compass sensors |
 | `rbw` | Bitwarden client, with the open pull request 403 (signing in from a new device) |
 | `phosh-autofill` | the window that offers logins to the keyboard; the vault itself is handled by `rbw` |

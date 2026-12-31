@@ -5,11 +5,16 @@
 #include <string.h>
 #include <alsa/asoundlib.h>
 
+#define MAX_ROUTES 256
+
 struct q6voiced {
 	char card[64];
 	snd_pcm_t *tx, *rx;
 	bool wanted;		/* a call is up: the voice path should be open */
 	unsigned int tries;	/* failed attempts for the current call */
+	snd_ctl_t *ctl;		/* open during a call, to notice a change of the output */
+	unsigned int numids[MAX_ROUTES], n_routes;
+	unsigned long long route, seen;	/* the route the path was opened with; the one of the last look */
 };
 
 static void quiet_alsa(const char *file, int line, const char *function, int err, const char *fmt, ...)
@@ -34,12 +39,78 @@ static int q6voiced_open_one(snd_pcm_t **pcm, const char *card, snd_pcm_stream_t
 	return ret;
 }
 
+/*
+ * The kernel driver reads the output (earpiece, loudspeaker) and the microphone once, when the
+ * voice path starts. A change during the call only switches the old output off: silence. So look
+ * at the mixer switches of the voice path during a call and open the path again when they change.
+ */
+static void routes_open(struct q6voiced *v)
+{
+	char name[sizeof(v->card)];
+	snd_ctl_elem_list_t *list;
+	unsigned int i, n;
+
+	if (v->ctl)
+		return;
+	snprintf(name, sizeof(name), "%s", v->card);
+	name[strcspn(name, ",")] = 0;
+	v->n_routes = 0;
+	if (snd_ctl_open(&v->ctl, name, SND_CTL_NONBLOCK) < 0) {
+		v->ctl = NULL;
+		return;
+	}
+	snd_ctl_elem_list_alloca(&list);
+	if (snd_ctl_elem_list(v->ctl, list) < 0)
+		return;
+	n = snd_ctl_elem_list_get_count(list);
+	if (snd_ctl_elem_list_alloc_space(list, n) < 0)
+		return;
+	if (snd_ctl_elem_list(v->ctl, list) >= 0) {
+		n = snd_ctl_elem_list_get_used(list);
+		for (i = 0; i < n && v->n_routes < MAX_ROUTES; i++) {
+			const char *e = snd_ctl_elem_list_get_name(list, i);
+
+			if (strstr(e, " Voice Mixer VoiceMMode1") || strstr(e, "VoiceMMode1 Capture Mixer "))
+				v->numids[v->n_routes++] = snd_ctl_elem_list_get_numid(list, i);
+		}
+	}
+	snd_ctl_elem_list_free_space(list);
+}
+
+static void routes_close(struct q6voiced *v)
+{
+	if (v->ctl)
+		snd_ctl_close(v->ctl);
+	v->ctl = NULL;
+	v->n_routes = 0;
+}
+
+/* A number that stands for the set of switches that are on, 0 for none */
+static unsigned long long routes_read(struct q6voiced *v)
+{
+	unsigned long long route = 0;
+	snd_ctl_elem_value_t *val;
+	unsigned int i;
+
+	snd_ctl_elem_value_alloca(&val);
+	for (i = 0; i < v->n_routes; i++) {
+		snd_ctl_elem_value_clear(val);
+		snd_ctl_elem_value_set_numid(val, v->numids[i]);
+		if (snd_ctl_elem_read(v->ctl, val) >= 0 && snd_ctl_elem_value_get_integer(val, 0))
+			route = route * 1000003 + v->numids[i];
+	}
+	return route;
+}
+
 static void q6voiced_open(struct q6voiced *v)
 {
 	int ret;
 
 	if (v->tx)
 		return; /* Already active */
+
+	routes_open(v);
+	v->route = v->seen = routes_read(v);
 
 	/*
 	 * Opening the PCM devices starts the stream.
@@ -79,6 +150,22 @@ static void q6voiced_close(struct q6voiced *v)
 	printf("PCM devices were closed.\n");
 }
 
+/* During a call: has the output changed, and is the new one the same at two looks in a row? */
+static void q6voiced_follow(struct q6voiced *v)
+{
+	unsigned long long now;
+
+	if (!v->tx || !v->n_routes)
+		return;
+	now = routes_read(v);
+	if (now && now != v->route && now == v->seen) {
+		printf("The output changed during the call, opening the voice path again.\n");
+		q6voiced_close(v);
+		q6voiced_open(v);
+	}
+	v->seen = now;
+}
+
 static void q6voiced_call(struct q6voiced *v, bool up)
 {
 	v->wanted = up;
@@ -89,6 +176,7 @@ static void q6voiced_call(struct q6voiced *v, bool up)
 			fprintf(stderr, "Call ended, the voice path was never ready (%u tries).\n", v->tries);
 		v->tries = 0;
 		q6voiced_close(v);
+		routes_close(v);
 	}
 }
 
@@ -188,7 +276,7 @@ int main(int argc, char **argv)
 	}
 
 	// Loop listening for signals being emmitted
-	while (dbus_connection_read_write(conn, (v.wanted && !v.tx) ? 200 : -1)) {
+	while (dbus_connection_read_write(conn, v.wanted ? 200 : -1)) {
 		// We need to process all received messages
 		while (msg = dbus_connection_pop_message(conn)) {
 			handle_signal(&v, msg, &err);
@@ -203,6 +291,8 @@ int main(int argc, char **argv)
 		/* The call is up but the voice route was not there yet: try again */
 		if (v.wanted && !v.tx)
 			q6voiced_open(&v);
+		else if (v.wanted)
+			q6voiced_follow(&v);
 	}
 
 	return 0;
