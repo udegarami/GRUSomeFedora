@@ -6,10 +6,10 @@
   grus-icons dots      the same symbols made of dots
   grus-icons light     dark symbols on light tiles
   grus-icons filter    the original icons in grey
-  grus-icons soft      dark symbols on round-cornered tiles in the soft colours of the look; apps without a symbol keep their own colours
+  grus-icons soft      dark symbols on round-cornered tiles in the soft colours of the look
   grus-icons off       the original icons
   grus-icons           update after apps were installed or removed
-An app without a symbol gets its own icon in grey, with "dots" its own icon made of dots. Further symbols: /usr/share/grus-icons/symbols/ICON.svg, or ICON.name with the name of an icon."""
+An app without a symbol gets its own icon in grey, with "dots" its own icon made of dots, with "soft" its own icon as a drawing in one colour. Further symbols: /usr/share/grus-icons/symbols/ICON.svg, or ICON.name with the name of an icon."""
 import io, json, math, os, shutil, sys, zlib
 # The list of apps must not depend on who starts this: a shell without the session's environment (ssh, a timer)
 # doesn't know the flatpak apps, and their icons were then removed from the theme as "apps that are gone".
@@ -21,7 +21,7 @@ os.environ.setdefault('XDG_CURRENT_DESKTOP', 'Phosh:GNOME')     # apps that only
 import cairo, gi
 gi.require_version('GdkPixbuf', '2.0')
 from gi.repository import Gio, GdkPixbuf, GLib
-SIZE, STYLES, VERSION = 384, ('symbols', 'dots', 'light', 'filter', 'soft'), 3
+SIZE, STYLES, VERSION = 384, ('symbols', 'dots', 'light', 'filter', 'soft'), 4
 DATA = GLib.get_user_data_dir(); THEMES = os.path.join(DATA, 'icons'); STATE = os.path.join(THEMES, 'grus-icons.json')
 BASES = [THEMES, os.path.join(DATA, 'flatpak/exports/share/icons'), '/var/lib/flatpak/exports/share/icons', '/usr/local/share/icons', '/usr/share/icons']
 OWN = os.environ.get('GRUS_ICONS_SYMBOLS', '/usr/share/grus-icons/symbols')
@@ -95,10 +95,11 @@ def cells(path, n):
         out.append(row)
     return out
 
-def halftone(path, n):
-    """The filter: any icon as n x n dot sizes (0..1). A logo on a plain tile loses the tile and fills the grid; other
-    pictures keep their outline in small dots and show their light parts (on a white tile: the coloured parts) in large ones."""
-    f = 3 * n; c = cells(path, f); solid = lambda i, j: 0 <= i < f and 0 <= j < f and c[j][i][0] > .5; lum = lambda q: .3 * q[1] + .59 * q[2] + .11 * q[3]
+def figure(path, f, ink=False):
+    """What an icon shows, as f x f strengths (0..1), and the cells of its figure if it has one. A logo on a plain tile
+    loses the tile; other pictures keep their outline weakly and show their light parts (on a white tile: the coloured
+    parts) strongly. With ink (a dark drawing on a light ground) a picture without a tile shows its dark parts strongly."""
+    c = cells(path, f); solid = lambda i, j: 0 <= i < f and 0 <= j < f and c[j][i][0] > .5; lum = lambda q: .3 * q[1] + .59 * q[2] + .11 * q[3]
     op = [(i, j) for j in range(f) for i in range(f) if solid(i, j)]
     if not op: raise ValueError('empty')
     rim = [(i, j) for i, j in op if not (solid(i - 1, j) and solid(i + 1, j) and solid(i, j - 1) and solid(i, j + 1))]; rims = set(rim); inner = [q for q in op if q not in rims]
@@ -131,7 +132,9 @@ def halftone(path, n):
     if not fig:
         # two tones. On a white or grey tile the figure is what has colour or is dark, else it is what is light.
         rl = sum(lum(c[j][i]) for i, j in rim) / len(rim); rs = sum(max(c[j][i][1:]) - min(c[j][i][1:]) for i, j in rim) / len(rim); paper = tile and rs < .2 and rl > .6
-        sig = {(i, j): (max(1 - lum(c[j][i]), max(c[j][i][1:]) - min(c[j][i][1:])) if paper else lum(c[j][i])) for i, j in op}
+        # a tile in one colour has a rim in one colour; a round painting (a globe, an animal) is a picture without a tile
+        spread = max(v[len(v) * 95 // 100] - v[len(v) * 5 // 100] for v in (sorted(c[j][i][n] for i, j in rim) for n in (1, 2, 3))); plain = tile and spread < .25; dark = ink and not plain and not paper
+        sig = {(i, j): (max(1 - lum(c[j][i]), max(c[j][i][1:]) - min(c[j][i][1:])) if paper else 1 - lum(c[j][i]) if dark else lum(c[j][i])) for i, j in op}
         v = sorted(sig.values()); lo, hi = v[len(v) * 3 // 100], v[len(v) * 97 // 100]; k = max(hi - lo, .2); sig = {q: min(max((x - lo) / k, 0), 1) for q, x in sig.items()}
         # the cut between the two tones that separates them best
         hist = [0] * 32
@@ -141,10 +144,14 @@ def halftone(path, n):
             n0 += hist[i]; s0 += i * hist[i]
             if 0 < n0 < tot and (s0 / n0 - (s1 - s0) / (tot - n0)) ** 2 * n0 * (tot - n0) > best: best, t = (s0 / n0 - (s1 - s0) / (tot - n0)) ** 2 * n0 * (tot - n0), (i + 1) / 32
         if hi - lo < .12: t = -1          # one tone only: all of it
-        low = 0 if paper else .14       # a white tile goes, as a plain one does
+        low = 0 if paper or (ink and plain) else .55 if ink else .14      # a white tile goes, as a plain one does
         for (i, j), x in sig.items(): val[j][i] = c[j][i][0] * (low + (1 - low) * min(max((x - t) / .12 + .5, 0), 1))
         fig = [q for q, x in sig.items() if x > t] if paper else []
-    x0, y0, side = 0, 0, f
+    return val, fig
+
+def halftone(path, n):
+    """The filter: any icon as n x n dot sizes (0..1); a figure fills the grid"""
+    f = 3 * n; val, fig = figure(path, f); x0, y0, side = 0, 0, f
     if fig:
         xs, ys = [i for i, j in fig], [j for i, j in fig]; side = max(max(xs) - min(xs), max(ys) - min(ys)) + 1; side += max(n - side, 0)
         x0, y0 = (min(xs) + max(xs) + 1 - side) / 2, (min(ys) + max(ys) + 1 - side) / 2
@@ -171,12 +178,25 @@ def colour(path, want):
     ok, png = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, want, want, True).save_to_bufferv('png', [], [])
     return cairo.ImageSurface.create_from_png(io.BytesIO(png))
 
+def drawing(path, want):
+    """The filter for the "soft" style: any icon as a drawing in one colour, its figure want pixels large, as a mask"""
+    f = 96; val, fig = figure(path, f, True); on = fig or [(i, j) for j in range(f) for i in range(f) if val[j][i] > .25]
+    if not on: raise ValueError('empty')
+    xs, ys = [i for i, j in on], [j for i, j in on]; k = want / (max(max(xs) - min(xs), max(ys) - min(ys)) + 1); st = cairo.ImageSurface.format_stride_for_width(cairo.FORMAT_A8, f)
+    src = cairo.ImageSurface.create_for_data(bytearray(b''.join(bytes(round(255 * v) for v in row).ljust(st, b'\0') for row in val)), cairo.FORMAT_A8, f, f, st)
+    n = int(f * k) + 1; out = cairo.ImageSurface(cairo.FORMAT_A8, n, n); c = cairo.Context(out); c.scale(k, k); c.set_source_surface(src, 0, 0); c.get_source().set_filter(cairo.FILTER_BILINEAR); c.paint(); out.flush()
+    # the enlarged edges are soft: make them steeper
+    d = out.get_data(); d[:] = bytes(d).translate(bytes(round(255 * min(max((i / 255 - .5) * 1.8 + .5, 0), 1)) for i in range(256))); out.mark_dirty()
+    return out, (min(xs) + max(xs) + 1) / 2 * k, (min(ys) + max(ys) + 1) / 2 * k
+
 def draw_soft(c, name, icon, sym, pairs):
     a, b, k, m = 2, SIZE - 2, SIZE * .3, SIZE / 2
     c.new_sub_path(); c.arc(b - k, a + k, k, -math.pi / 2, 0); c.arc(b - k, b - k, k, 0, math.pi / 2); c.arc(a + k, b - k, k, math.pi / 2, math.pi); c.arc(a + k, a + k, k, math.pi, 1.5 * math.pi); c.close_path()
-    if sym:
-        tile, ink = pairs[zlib.crc32(name.encode()) % len(pairs)]; c.set_source_rgb(*rgb(tile)); c.fill(); c.set_source_rgb(*rgb(ink)); g, x, y = mask(sym, SIZE * .46); c.mask_surface(g, m - x, m - y); return
-    # No symbol: the app's own colours. An icon that is a filled tile itself takes the whole shape, a free drawing sits on a light tile.
+    try: g, x, y = mask(sym, SIZE * .46) if sym else drawing(icon, SIZE * .5)
+    except ValueError: g = None
+    if g:
+        tile, ink = pairs[zlib.crc32(name.encode()) % len(pairs)]; c.set_source_rgb(*rgb(tile)); c.fill(); c.set_source_rgb(*rgb(ink)); c.mask_surface(g, m - x, m - y); return
+    # Nothing to draw from: the app's own colours. An icon that is a filled tile itself takes the whole shape, a free drawing sits on a light tile.
     w, h, rows = load(icon, 32); filled = sum(v > 200 for r in rows for v in r[3::4]) > .8 * w * h
     c.set_source_rgb(.96, .965, .975); c.fill_preserve(); c.clip(); g = colour(icon, int(SIZE * (1.04 if filled else .66)))
     c.set_source_surface(g, (SIZE - g.get_width()) / 2, (SIZE - g.get_height()) / 2); c.paint()

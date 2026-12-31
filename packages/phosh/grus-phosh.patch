@@ -8403,6 +8403,150 @@
  }
  
  
+--- a/src/layout-manager.c
++++ b/src/layout-manager.c
+@@ -49,6 +49,7 @@
+   guint                       corner_shift;
+   guint                       network_box_shift;
+   guint                       indicators_box_shift;
++  guint                       notch_width;
+ 
+   PhoshMonitor               *builtin;
+ };
+@@ -87,6 +88,7 @@
+  * get_clock_pos:
+  * @self: The layout manager
+  * @clock_box_shift:(out): How far to shift the settings clock box downwards
++ * @notch_width:(out): The width in the middle of the top bar that a notch needs, 0 without one
+  *
+  * Update the clock's positions.
+  *
+@@ -99,7 +101,7 @@
+  * Returns: The desired clock position
+  */
+ static PhoshLayoutClockPosition
+-get_clock_pos (PhoshLayoutManager *self, guint *clock_box_shift)
++get_clock_pos (PhoshLayoutManager *self, guint *clock_box_shift, guint *notch_width)
+ {
+   PhoshLayoutClockPosition clock_pos = PHOSH_LAYOUT_CLOCK_POS_CENTER;
+   GListModel *cutouts;
+@@ -107,6 +109,14 @@
+   GdkRectangle clock_box_rect;
+   float scale;
+   guint shift = 0;
++  const char *fake = g_getenv ("PHOSH_FAKE_NOTCH");
++
++  *notch_width = 0;
++  /* For test benches, whose display has no notch: "PHOSH_FAKE_NOTCH=WIDTH" pretends one of that width in the middle */
++  if (fake) {
++    *notch_width = g_ascii_strtoull (fake, NULL, 10) + 2 * PHOSH_TOP_BAR_CUTOUT_MIN_PADDING;
++    return PHOSH_LAYOUT_CLOCK_POS_LEFT;
++  }
+ 
+   if (self->layout != PHOSH_SHELL_LAYOUT_DEVICE)
+     return clock_pos;
+@@ -147,6 +157,14 @@
+     if (!gdk_rectangle_intersect (&notch, &clock_rect, NULL))
+         continue;
+ 
++    /* What a widget in the middle of the bar has to cover so that nothing is drawn under the notch */
++    {
++      int center = self->builtin->width / scale / 2.0;
++      int half = MAX (center - notch.x, notch.x + notch.width - center);
++
++      *notch_width = 2 * MAX (half, 0) + 2 * PHOSH_TOP_BAR_CUTOUT_MIN_PADDING;
++    }
++
+     overlap_left = network_box_rect.width + center_clock_rect.width - notch.x;
+     if (overlap_left <= 0) {
+       clock_pos = PHOSH_LAYOUT_CLOCK_POS_LEFT;
+@@ -258,7 +276,7 @@
+   float r, a, b, c, scale;
+   guint shift = PHOSH_TOP_BAR_MIN_PADDING;
+ 
+-  if (self->layout != PHOSH_SHELL_LAYOUT_DEVICE)
++  if (self->layout != PHOSH_SHELL_LAYOUT_DEVICE || self->builtin == NULL)
+     goto out;
+ 
+   scale = phosh_monitor_get_fractional_scale (self->builtin);
+@@ -300,15 +318,17 @@
+   PhoshLayoutClockPosition pos;
+   guint corner_shift, clock_box_shift = 0;
+   guint network_box_shift = 0, indicators_box_shift = 0;
++  guint notch_width = 0;
+ 
+   corner_shift = get_corner_shift (self);
+   get_cutout_shifts (self, &network_box_shift, &indicators_box_shift);
+-  pos = get_clock_pos (self, &clock_box_shift);
++  pos = get_clock_pos (self, &clock_box_shift, &notch_width);
+ 
+   indicators_box_shift = MAX (indicators_box_shift, corner_shift);
+   network_box_shift = MAX (network_box_shift, corner_shift);
+ 
+   if (self->corner_shift == corner_shift &&
++      self->notch_width == notch_width &&
+       self->network_box_shift == network_box_shift &&
+       self->indicators_box_shift == indicators_box_shift &&
+       self->clock_pos == pos &&
+@@ -317,6 +337,7 @@
+   }
+ 
+   self->clock_pos = pos;
++  self->notch_width = notch_width;
+   self->clock_box_shift = clock_box_shift;
+   self->corner_shift = corner_shift;
+   self->network_box_shift = network_box_shift;
+@@ -379,7 +400,7 @@
+   self->layout = layout;
+   g_debug ("New layout is %d", layout);
+ 
+-  if (self->builtin && phosh_monitor_is_configured (self->builtin))
++  if ((self->builtin && phosh_monitor_is_configured (self->builtin)) || g_getenv ("PHOSH_FAKE_NOTCH"))
+     update_layout (self);
+ }
+ 
+@@ -430,6 +451,8 @@
+                            self,
+                            G_CONNECT_SWAPPED);
+   on_shell_layout_changed (self);
++  if (g_getenv ("PHOSH_FAKE_NOTCH"))
++    update_layout (self);
+ 
+   compatibles = gm_device_tree_get_compatibles (NULL, &err);
+   if (compatibles != NULL) {
+@@ -469,6 +492,22 @@
+ }
+ 
+ /**
++ * phosh_layout_manager_get_notch_width:
++ * @self: The layout manager
++ *
++ * The width in the middle of the top bar that has to stay empty because of a notch.
++ *
++ * Returns: The width, 0 if there is no notch in the top bar
++ */
++guint
++phosh_layout_manager_get_notch_width (PhoshLayoutManager *self)
++{
++  g_return_val_if_fail (PHOSH_IS_LAYOUT_MANAGER (self), 0);
++
++  return self->notch_width;
++}
++
++/**
+  * phosh_layout_manager_get_clock_box_shift:
+  * @self: The layout manager
+  *
+--- a/src/layout-manager.h
++++ b/src/layout-manager.h
+@@ -21,6 +21,7 @@
+ PhoshLayoutManager          *phosh_layout_manager_new (void);
+ PhoshLayoutClockPosition     phosh_layout_manager_get_clock_pos        (PhoshLayoutManager *self);
+ guint                        phosh_layout_manager_get_clock_box_shift  (PhoshLayoutManager *self);
++guint                        phosh_layout_manager_get_notch_width      (PhoshLayoutManager *self);
+ void                         phosh_layout_manager_get_box_shifts       (PhoshLayoutManager *self,
+                                                                         guint *network_shift,
+                                                                         guint *indicators_shift,
 --- a/src/lockscreen.c
 +++ b/src/lockscreen.c
 @@ -96,11 +96,13 @@
@@ -10972,7 +11116,7 @@
  }
  
  #top-bar-bin:not(.p-solid) #top-bar label {
-@@ -24,24 +29,26 @@
+@@ -24,24 +29,32 @@
  }
  
  #top-bar {
@@ -10991,6 +11135,12 @@
    font-feature-settings: "tnum";
  }
  
++/* After the clock: icons of the apps that have notifications */
++.phosh-topbar-notifications label {
++  font-size: 11px;
++  font-weight: 700;
++}
++
  .phosh-topbar-clock {
 -  font-weight: bold;
 +  font-weight: 600;
@@ -11003,7 +11153,7 @@
  }
  
  /* When moved to the left because of a cutout */
-@@ -109,13 +116,14 @@
+@@ -109,13 +122,14 @@
  }
  
  phosh-quick-setting:checked button:hover {
@@ -11022,7 +11172,7 @@
  }
  
  phosh-quick-setting:disabled {
-@@ -156,8 +164,117 @@
+@@ -156,8 +170,117 @@
    padding: 8px 12px;
  }
  
@@ -11142,7 +11292,7 @@
  }
  
  /*
-@@ -167,9 +284,6 @@
+@@ -167,9 +290,6 @@
    -gtk-icon-style: symbolic;
  }
  
@@ -11152,7 +11302,7 @@
  
  /* Toggle buttions to open details in settings */
  button.phosh-settings-details,
-@@ -246,6 +360,216 @@
+@@ -246,6 +366,216 @@
  }
  
  /*
@@ -11369,7 +11519,7 @@
   * Settings gear button
   */
  #settings-gear {
-@@ -262,7 +586,6 @@
+@@ -262,7 +592,6 @@
    background-position: center;
    background-size: 150px 15px;
    background-repeat: no-repeat;
@@ -11377,7 +11527,7 @@
  }
  
  .p-active #powerbar {
-@@ -291,6 +614,16 @@
+@@ -291,6 +620,16 @@
   * Overview (app grid with favorites and activities)
   */
  
@@ -11394,7 +11544,7 @@
  phosh-activity > widget > button {
    background: none;
    transition: none;
-@@ -302,12 +635,15 @@
+@@ -302,12 +641,15 @@
    padding: 0px;
  }
  
@@ -11415,7 +11565,7 @@
    outline: none;
  }
  
-@@ -336,7 +672,8 @@
+@@ -336,7 +678,8 @@
    background-color: @phosh_activity_bg_color;
  }
  
@@ -11425,7 +11575,7 @@
    background: none;
    color: @phosh_fg_color;
  }
-@@ -349,6 +686,496 @@
+@@ -349,6 +692,496 @@
    border-radius: 50%;
  }
  
@@ -11922,7 +12072,7 @@
  .phosh-overview {
    background: none;
    color: @phosh_fg_color;
-@@ -369,15 +1196,17 @@
+@@ -369,15 +1202,17 @@
  }
  
  /* Search Bar */
@@ -11943,7 +12093,7 @@
    color: inherit;
  }
  
-@@ -386,9 +1215,14 @@
+@@ -386,9 +1221,14 @@
    opacity: 0.7;
  }
  
@@ -11960,7 +12110,7 @@
  }
  
  phosh-app-grid {
-@@ -396,6 +1230,32 @@
+@@ -396,6 +1236,32 @@
    color: @phosh_fg_color;
  }
  
@@ -11993,7 +12143,7 @@
  phosh-app-grid separator {
    background: @phosh_borders_color;
    min-height: 2px;
-@@ -405,28 +1265,41 @@
+@@ -405,28 +1271,41 @@
  
  phosh-app-grid-button button {
    font-size: 0.8rem;
@@ -12041,7 +12191,7 @@
  }
  
  phosh-app-grid-folder-button button:active,
-@@ -434,11 +1307,14 @@
+@@ -434,11 +1313,14 @@
  phosh-app-grid-folder-button button:hover:active,
  phosh-app-grid-folder-button button:focus {
    background: alpha(@phosh_bg_color,.6);
@@ -12058,7 +12208,7 @@
  }
  
  #phosh-filter-adaptive-btn {
-@@ -452,7 +1328,8 @@
+@@ -452,7 +1334,8 @@
  }
  
  /* app-grid button popover */
@@ -12068,7 +12218,7 @@
    padding: 3px;
    font-size: 110%;
  }
-@@ -478,8 +1355,11 @@
+@@ -478,8 +1361,11 @@
  
  /* Clock */
  #phosh-lockscreen-clock {
@@ -12082,7 +12232,7 @@
    font-feature-settings: "tnum";
    margin: 12px 0;
    transition: 200ms ease;
-@@ -488,8 +1368,10 @@
+@@ -488,8 +1374,10 @@
  }
  
  #phosh-lockscreen-date {
@@ -12095,7 +12245,7 @@
    margin: 6px 0;
    transition: 200ms ease;
    text-shadow: 1px 1px 1.1px rgba(0, 0, 0, 0.6);
-@@ -497,7 +1379,7 @@
+@@ -497,7 +1385,7 @@
  
  .p-small #phosh-lockscreen-clock {
    padding-top: 0px;
@@ -12104,7 +12254,7 @@
    transition: 200ms ease;
  }
  .p-small #phosh-lockscreen-date {
-@@ -548,19 +1430,48 @@
+@@ -548,19 +1436,48 @@
  
  /* Lockscreen keypad */
  phosh-keypad label.digit {
@@ -12160,7 +12310,7 @@
  phosh-keypad image {
    -gtk-icon-shadow: 1px 1px 1.1px rgba(0, 0, 0, 0.6);
  }
-@@ -572,10 +1483,10 @@
+@@ -572,10 +1489,10 @@
  }
  
  phosh-keypad button:active,
@@ -12175,7 +12325,7 @@
  }
  
  phosh-lockscreen button.pin-submit,
-@@ -685,6 +1596,90 @@
+@@ -685,6 +1602,90 @@
    font-size: 120%;
  }
  
@@ -12266,7 +12416,7 @@
  .phosh-end-session-dialog .phosh-end-session-subtitle {
    font-feature-settings: "tnum";
  }
-@@ -1049,6 +2044,22 @@
+@@ -1049,6 +2050,22 @@
    border-radius: 2px;
  }
  
@@ -12289,7 +12439,7 @@
  /*
   * Splash
   */
-@@ -1218,7 +2229,6 @@
+@@ -1218,7 +2235,6 @@
  /* FIXME: an override to prevent double highlighting on some buttons */
  phosh-quick-setting button:focus,
  phosh-app-grid-button button:hover,
@@ -12297,7 +12447,7 @@
  phosh-media-player button:hover {
    background: none;
  }
-@@ -1301,3 +2311,114 @@
+@@ -1301,3 +2317,114 @@
  calendar:selected {
    background-color: @theme_selected_bg_color;
  }
@@ -12503,7 +12653,20 @@
    needle = G_APP_INFO (phosh_get_desktop_app_info_for_app_id (app_id));
 --- a/src/top-panel.c
 +++ b/src/top-panel.c
-@@ -29,6 +29,7 @@
+@@ -18,6 +18,7 @@
+ 
+ #include "layersurface-priv.h"
+ #include "layout-manager.h"
++#include "notifications/notify-manager.h"
+ #include "plugin-loader.h"
+ #include "shell-priv.h"
+ #include "session-manager.h"
+@@ -25,10 +26,12 @@
+ #include "status-icons-box.h"
+ #include "top-panel.h"
+ #include "top-panel-bg.h"
++#include "app-grid-button.h"
+ #include "arrow.h"
  #include "util.h"
  #include "wall-clock.h"
  
@@ -12511,7 +12674,36 @@
  #include <handy.h>
  
  #define GNOME_DESKTOP_USE_UNSTABLE_API
-@@ -193,7 +194,7 @@
+@@ -91,6 +94,10 @@
+   GtkWidget *top_bar_bin;
+   GtkWidget *box_top_bar;
+   GtkWidget *lbl_clock;      /* top-bar clock */
++  GtkWidget *box_notify;     /* top-bar: icons of the apps that have notifications */
++  GtkWidget *notch_spacer;   /* top-bar: keeps the middle free when the display has a notch there */
++  guint      notify_icons_id;
++  GSettings *notification_settings;
+   GtkWidget *lbl_lang;
+   PhoshStatusIconsBox *status_icons_box;
+ 
+@@ -139,6 +146,9 @@
+ }
+ 
+ 
++static void on_notify_list_changed (PhoshTopPanel *self);
++
++
+ static void
+ set_on_lockscreen (PhoshTopPanel *self, gboolean on_lockscreen)
+ {
+@@ -148,6 +158,7 @@
+   self->on_lockscreen = on_lockscreen;
+ 
+   maybe_enable_two_column_mode (self);
++  on_notify_list_changed (self);
+ }
+ 
+ 
+@@ -193,7 +204,7 @@
  
  
  static void
@@ -12520,7 +12712,7 @@
  {
    int handle, offset;
  
-@@ -213,9 +214,9 @@
+@@ -213,9 +224,9 @@
                                      PHOSH_DRAG_SURFACE_DRAG_MODE_HANDLE);
    phosh_drag_surface_set_drag_handle (PHOSH_DRAG_SURFACE (self), handle);
  
@@ -12533,7 +12725,7 @@
  }
  
  
-@@ -377,6 +378,42 @@
+@@ -377,6 +388,42 @@
  
  
  static void
@@ -12576,7 +12768,7 @@
  wall_clock_notify_cb (PhoshTopPanel  *self,
                        GParamSpec     *pspec,
                        PhoshWallClock *wall_clock)
-@@ -565,15 +602,24 @@
+@@ -565,15 +612,24 @@
    double progress, transparency;
  
    gtk_window_get_size (GTK_WINDOW (self), &width, &height);
@@ -12603,7 +12795,7 @@
  static void
  on_drag_state_changed (PhoshTopPanel *self)
  {
-@@ -620,8 +666,10 @@
+@@ -620,8 +676,10 @@
    if (self->state == PHOSH_TOP_PANEL_STATE_FOLDED)
      phosh_settings_hide_details (PHOSH_SETTINGS (self->settings));
  
@@ -12615,7 +12807,7 @@
  
    phosh_layer_surface_set_kbd_interactivity (PHOSH_LAYER_SURFACE (self), kbd_interactivity);
    phosh_layer_surface_wl_surface_commit (PHOSH_LAYER_SURFACE (self));
-@@ -676,6 +724,19 @@
+@@ -676,6 +734,19 @@
  }
  
  
@@ -12635,7 +12827,7 @@
  static GActionEntry entries[] = {
    { .name = "poweroff", .activate = on_shutdown_action },
    { .name = "restart", .activate = on_restart_action },
-@@ -686,6 +747,7 @@
+@@ -686,6 +757,7 @@
    { .name = "launch-mobile-panel",
      .activate = on_launch_mobile_panel_activated,
      .parameter_type = "(sav)" },
@@ -12643,7 +12835,7 @@
  };
  
  
-@@ -772,6 +834,11 @@
+@@ -772,6 +844,11 @@
                            action, "enabled",
                            G_BINDING_SYNC_CREATE | G_BINDING_INVERT_BOOLEAN);
  
@@ -12655,7 +12847,7 @@
    g_object_bind_property (self, "on-lockscreen",
                            self->launch_settings_revealer,
                            "visible",
-@@ -789,8 +856,15 @@
+@@ -789,8 +866,15 @@
    add_keybindings (self);
  
    g_signal_connect (self, "notify::drag-state", G_CALLBACK (on_drag_state_changed), NULL);
@@ -12671,7 +12863,155 @@
    g_signal_connect_object (phosh_shell_get_style_manager (shell),
                             "notify::theme-name",
                             G_CALLBACK (on_theme_name_changed),
-@@ -1129,6 +1203,8 @@
+@@ -824,6 +908,9 @@
+   }
+   g_clear_pointer (&self->background, phosh_cp_widget_destroy);
+   g_clear_object (&self->cutout_css_provider);
++  g_clear_object (&self->notch_spacer);
++  g_clear_handle_id (&self->notify_icons_id, g_source_remove);
++  g_clear_object (&self->notification_settings);
+ 
+   G_OBJECT_CLASS (phosh_top_panel_parent_class)->dispose (object);
+ }
+@@ -946,6 +1033,7 @@
+   gtk_widget_class_bind_template_child (widget_class, PhoshTopPanel, click_gesture);
+   gtk_widget_class_bind_template_child (widget_class, PhoshTopPanel, launch_settings_revealer);
+   gtk_widget_class_bind_template_child (widget_class, PhoshTopPanel, lbl_clock);
++  gtk_widget_class_bind_template_child (widget_class, PhoshTopPanel, box_notify);
+   gtk_widget_class_bind_template_child (widget_class, PhoshTopPanel, lbl_clock2);
+   gtk_widget_class_bind_template_child (widget_class, PhoshTopPanel, lbl_date);
+   gtk_widget_class_bind_template_child (widget_class, PhoshTopPanel, lbl_lang);
+@@ -999,14 +1087,95 @@
+ }
+ 
+ 
++#define NOTIFY_ICONS_MAX 4
++
++/* Left of the bar, after the clock: one small icon per app that has notifications, like on other phones */
++static gboolean
++update_notify_icons (gpointer data)
++{
++  PhoshTopPanel *self = PHOSH_TOP_PANEL (data);
++  PhoshNotifyManager *manager = phosh_notify_manager_get_default ();
++  GListModel *list = G_LIST_MODEL (phosh_notify_manager_get_list (manager));
++  guint n = g_list_model_get_n_items (list);
++
++  self->notify_icons_id = 0;
++  gtk_container_foreach (GTK_CONTAINER (self->box_notify), (GtkCallback) gtk_widget_destroy, NULL);
++
++  /* Who wants no notifications on the lock screen doesn't want to see there which apps have some either */
++  if (self->on_lockscreen && !g_settings_get_boolean (self->notification_settings, "show-in-lock-screen"))
++    n = 0;
++
++  for (guint i = 0; i < n && i < NOTIFY_ICONS_MAX; i++) {
++    g_autoptr (GListModel) source = g_list_model_get_item (list, i);
++    g_autoptr (PhoshNotification) noti = g_list_model_get_item (source, 0);
++    GIcon *icon = noti ? phosh_notification_get_app_icon (noti) : NULL;
++    g_autoptr (GIcon) small = NULL;
++    GtkWidget *img;
++
++    if (G_IS_THEMED_ICON (icon) &&
++        g_strv_contains (g_themed_icon_get_names (G_THEMED_ICON (icon)), PHOSH_APP_UNKNOWN_ICON))
++      icon = NULL;
++
++    if (G_IS_THEMED_ICON (icon)) {
++      /* The one-colour drawing of the app if it has one: it takes the colour of the bar's text */
++      const char * const *names = g_themed_icon_get_names (G_THEMED_ICON (icon));
++      g_autoptr (GPtrArray) all = g_ptr_array_new_with_free_func (g_free);
++
++      for (guint k = 0; names[k]; k++) {
++        if (!g_str_has_suffix (names[k], "-symbolic"))
++          g_ptr_array_add (all, g_strconcat (names[k], "-symbolic", NULL));
++      }
++      for (guint k = 0; names[k]; k++)
++        g_ptr_array_add (all, g_strdup (names[k]));
++      small = g_themed_icon_new_from_names ((char **) all->pdata, all->len);
++    } else if (icon) {
++      small = g_object_ref (icon);
++    } else {
++      small = g_themed_icon_new ("preferences-system-notifications-symbolic");
++    }
++
++    img = gtk_image_new_from_gicon (small, GTK_ICON_SIZE_MENU);
++    gtk_image_set_pixel_size (GTK_IMAGE (img), 13);
++    gtk_widget_show (img);
++    gtk_container_add (GTK_CONTAINER (self->box_notify), img);
++  }
++
++  if (n > NOTIFY_ICONS_MAX) {
++    g_autofree char *more = g_strdup_printf ("+%u", n - NOTIFY_ICONS_MAX);
++    GtkWidget *label = gtk_label_new (more);
++
++    gtk_widget_show (label);
++    gtk_container_add (GTK_CONTAINER (self->box_notify), label);
++  }
++
++  return G_SOURCE_REMOVE;
++}
++
++
++/* The list tells about a new app before that app's notification is in it: look a moment later */
++static void
++on_notify_list_changed (PhoshTopPanel *self)
++{
++  if (self->notify_icons_id == 0)
++    self->notify_icons_id = g_idle_add (update_notify_icons, self);
++}
++
++
+ static void
+ set_clock_position (PhoshTopPanel *self, PhoshLayoutManager *layout_manager)
+ {
+   PhoshLayoutClockPosition pos;
+-  guint top_margin = 0;
++  guint top_margin = 0, notch_width;
+ 
+   /* Top-bar clock */
+   pos = phosh_layout_manager_get_clock_pos (layout_manager);
++  notch_width = phosh_layout_manager_get_notch_width (layout_manager);
++  if (self->notch_spacer == NULL) {
++    self->notch_spacer = g_object_ref_sink (gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0));
++    gtk_widget_show (self->notch_spacer);
++  }
++  if (gtk_widget_get_parent (self->notch_spacer))
++    gtk_container_remove (GTK_CONTAINER (self->box_top_bar), self->notch_spacer);
+   gtk_container_remove (GTK_CONTAINER (self->box_top_bar), self->lbl_clock);
+   phosh_util_toggle_style_class (self->lbl_clock, "left", FALSE);
+   phosh_util_toggle_style_class (self->lbl_clock, "right", FALSE);
+@@ -1029,6 +1198,12 @@
+     g_assert_not_reached ();
+   }
+ 
++  /* The state icons on the right take all the room they get: keep them out of the notch */
++  if (pos != PHOSH_LAYOUT_CLOCK_POS_CENTER && notch_width) {
++    gtk_widget_set_size_request (self->notch_spacer, notch_width, -1);
++    gtk_box_set_center_widget (GTK_BOX (self->box_top_bar), self->notch_spacer);
++  }
++
+   /* Shift down settings menu clock */
+   top_margin = phosh_layout_manager_get_clock_box_shift (layout_manager);
+   gtk_widget_set_margin_top (self->box_clock, top_margin);
+@@ -1101,6 +1276,19 @@
+                            G_CONNECT_SWAPPED);
+   on_layout_changed (self, layout_manager);
+ 
++  g_signal_connect_object (phosh_notify_manager_get_list (phosh_notify_manager_get_default ()),
++                           "items-changed",
++                           G_CALLBACK (on_notify_list_changed),
++                           self,
++                           G_CONNECT_SWAPPED);
++  self->notification_settings = g_settings_new ("org.gnome.desktop.notifications");
++  g_signal_connect_object (self->notification_settings,
++                           "changed::show-in-lock-screen",
++                           G_CALLBACK (on_notify_list_changed),
++                           self,
++                           G_CONNECT_SWAPPED);
++  on_notify_list_changed (self);
++
+   self->custom_status_icons_settings = g_settings_new (CUSTOM_STATUS_ICONS_SCHEMA);
+   self->custom_status_icons_loader = phosh_plugin_loader_new ((GStrv) plugin_dirs,
+                                                               PHOSH_EXTENSION_POINT_STATUS_ICON_WIDGET);
+@@ -1129,6 +1317,8 @@
                                   ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
                         "layer", layer,
                         "kbd-interactivity", FALSE,
@@ -13412,7 +13752,68 @@
              <child>
                <object class="GtkBox" id="top_bar_bin">
                  <property name="visible">1</property>
-@@ -285,7 +286,7 @@
+@@ -219,52 +220,16 @@
+                     <!-- PHOSH_TOP_PANEL_HEIGHT -->
+                     <property name="height-request">32</property>
+                     <child>
+-                      <object class="GtkBox" id="box_network">
++                      <object class="GtkBox" id="box_notify">
+                         <property name="visible">1</property>
+-                        <child>
+-                          <object class="PhoshRevealer">
+-                            <property name="visible">1</property>
+-                            <property name="show-child" bind-source="wwaninfo" bind-property="present" bind-flags="sync-create"/>
+-                            <property name="child">wwaninfo</property>
+-                          </object>
+-                        </child>
+-                        <child>
+-                          <object class="PhoshRevealer">
+-                            <property name="visible">1</property>
+-                            <property name="show-child" bind-source="wifiinfo" bind-property="present" bind-flags="sync-create"/>
+-                            <property name="child">wifiinfo</property>
+-                          </object>
+-                        </child>
+-                        <child>
+-                          <object class="PhoshRevealer">
+-                            <property name="visible">1</property>
+-                            <property name="show-child" bind-source="btinfo" bind-property="present" bind-flags="sync-create"/>
+-                            <property name="child">btinfo</property>
+-                          </object>
+-                        </child>
+-                        <child>
+-                          <object class="PhoshRevealer">
+-                            <property name="visible">1</property>
+-                            <property name="show-child" bind-source="vpn_info" bind-property="enabled" bind-flags="sync-create"/>
+-                            <property name="child">vpn_info</property>
+-                          </object>
+-                        </child>
+-                        <child>
+-                          <object class="PhoshRevealer">
+-                            <property name="visible">1</property>
+-                            <property name="show-child" bind-source="connectivity_info" bind-property="connectivity" bind-flags="invert-boolean|sync-create"/>
+-                            <property name="child">connectivity_info</property>
+-                          </object>
+-                        </child>
+-                        <child>
+-                          <object class="PhoshRevealer">
+-                            <property name="visible">1</property>
+-                            <property name="show-child" bind-source="docked_info" bind-property="enabled" bind-flags="sync-create"/>
+-                            <property name="child">docked_info</property>
+-                          </object>
+-                        </child>
++                        <property name="spacing">6</property>
++                        <property name="margin-start">8</property>
++                        <property name="valign">center</property>
++                        <style>
++                          <class name="phosh-topbar-notifications"/>
++                        </style>
+                       </object>
+-                      <!-- box_network -->
++                      <!-- box_notify: one small icon per app that has notifications -->
+                     </child>
+                     <child type="center">
+                       <object class="GtkLabel" id="lbl_clock">
+@@ -285,7 +250,7 @@
                          <child>
                            <object class="PhoshStatusIconsBox" id="status_icons_box">
                              <property name="visible">1</property>
@@ -13421,7 +13822,53 @@
                              <property name="align">end</property>
                              <child>
                                <object class="GtkLabel" id="lbl_lang">
-@@ -325,7 +326,7 @@
+@@ -322,10 +287,53 @@
+                                 <property name="child">location_info</property>
+                               </object>
+                             </child>
++                            <!-- What the phone is connected to, like on other phones: next to the battery -->
++                            <child>
++                              <object class="PhoshRevealer">
++                                <property name="visible">1</property>
++                                <property name="show-child" bind-source="docked_info" bind-property="enabled" bind-flags="sync-create"/>
++                                <property name="child">docked_info</property>
++                              </object>
++                            </child>
++                            <child>
++                              <object class="PhoshRevealer">
++                                <property name="visible">1</property>
++                                <property name="show-child" bind-source="vpn_info" bind-property="enabled" bind-flags="sync-create"/>
++                                <property name="child">vpn_info</property>
++                              </object>
++                            </child>
++                            <child>
++                              <object class="PhoshRevealer">
++                                <property name="visible">1</property>
++                                <property name="show-child" bind-source="connectivity_info" bind-property="connectivity" bind-flags="invert-boolean|sync-create"/>
++                                <property name="child">connectivity_info</property>
++                              </object>
++                            </child>
++                            <child>
++                              <object class="PhoshRevealer">
++                                <property name="visible">1</property>
++                                <property name="show-child" bind-source="btinfo" bind-property="present" bind-flags="sync-create"/>
++                                <property name="child">btinfo</property>
++                              </object>
++                            </child>
++                            <child>
++                              <object class="PhoshRevealer">
++                                <property name="visible">1</property>
++                                <property name="show-child" bind-source="wifiinfo" bind-property="present" bind-flags="sync-create"/>
++                                <property name="child">wifiinfo</property>
++                              </object>
++                            </child>
++                            <child>
++                              <object class="PhoshRevealer">
++                                <property name="visible">1</property>
++                                <property name="show-child" bind-source="wwaninfo" bind-property="present" bind-flags="sync-create"/>
++                                <property name="child">wwaninfo</property>
++                              </object>
++                            </child>
                              <child>
                                <object class="PhoshBatteryInfo" id="batteryinfo">
                                  <property name="visible">1</property>
@@ -13430,7 +13877,7 @@
                                </object>
                              </child>
                            </object>
-@@ -362,13 +363,11 @@
+@@ -362,13 +370,11 @@
                  <child>
                    <object class="GtkRevealer" id="launch_settings_revealer">
                      <property name="visible">1</property>
@@ -13446,13 +13893,12 @@
                          <property name="valign">end</property>
                          <property name="halign">end</property>
                          <property name="name">settings-gear</property>
-@@ -398,46 +397,46 @@
+@@ -398,46 +404,40 @@
      </child>
    </template>
    <object class="PhoshWWanInfo" id="wwaninfo">
 -    <property name="margin-end">8</property>
 -    <property name="pixel-size">16</property>
-+    <property name="margin-end">7</property>
 +    <property name="pixel-size">13</property>
      <property name="show-detail">1</property>
      <style>
@@ -13463,31 +13909,26 @@
 -    <property name="pixel-size">16</property>
 -    <property name="margin-end">8</property>
 +    <property name="pixel-size">13</property>
-+    <property name="margin-end">7</property>
    </object>
    <object class="PhoshBtInfo" id="btinfo">
 -    <property name="pixel-size">16</property>
 -    <property name="margin-end">8</property>
 +    <property name="pixel-size">13</property>
-+    <property name="margin-end">7</property>
    </object>
    <object class="PhoshVpnInfo" id="vpn_info">
 -    <property name="pixel-size">16</property>
 -    <property name="margin-end">8</property>
 +    <property name="pixel-size">13</property>
-+    <property name="margin-end">7</property>
    </object>
    <object class="PhoshConnectivityInfo" id="connectivity_info">
 -    <property name="pixel-size">16</property>
 -    <property name="margin-end">8</property>
 +    <property name="pixel-size">13</property>
-+    <property name="margin-end">7</property>
    </object>
    <object class="PhoshDockedInfo" id="docked_info">
 -    <property name="pixel-size">16</property>
 -    <property name="margin-end">8</property>
 +    <property name="pixel-size">13</property>
-+    <property name="margin-end">7</property>
    </object>
    <object class="PhoshHksInfo" id="hks_info_mic">
      <property name="device-type">mic</property>

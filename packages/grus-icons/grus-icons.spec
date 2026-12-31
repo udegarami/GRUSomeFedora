@@ -11,7 +11,7 @@ Requires:       python3-gobject python3-cairo gdk-pixbuf2 adwaita-icon-theme
 
 %description
 Makes an icon theme from the symbols the apps bring for GNOME: white on dark tiles, made of dots, dark on light tiles, or the original icons in grey.
-Apps without a symbol get their own icon in grey. New apps are added by themselves. "grus-icons symbols" switches it on, "grus-icons off" off.
+Apps without a symbol get their own icon through a filter (grey, dots or one colour, by style). New apps are added by themselves. "grus-icons symbols" switches it on, "grus-icons off" off.
 
 %prep
 %setup -q -n grus-icons

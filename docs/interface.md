@@ -24,6 +24,9 @@ wallpaper, a clock and widgets, and the apps one swipe away.
   batteries of connected devices, storage, memory, switches for Wi-Fi, Bluetooth, torch, silent and dark style; search; app shortcuts.
   The chooser lists them as a catalogue, grouped under the app that a tap on the widget opens.
 * Panel, dialogs and the volume bar are light by day and dark at night, with the style of the apps (see "By the clock").
+* The top bar reads like the one of other phones (`top-panel.c`, `top-panel.ui`): the time first, then one small icon per app that has
+  notifications; on the right the state icons with Bluetooth, Wi-Fi, mobile network and the battery last. Where the display has a notch in the
+  middle, a spacer of the notch's width keeps that place free (`layout-manager.c`).
 
 ## Display server (package `phoc`)
 
@@ -48,7 +51,8 @@ Two large tiles, round switches, and thick sliders for brightness and volume who
 
 ## App icons (`grus-icons`)
 
-A program draws every app's icon in one style from the app's own symbol, or, where there is none, filters the app's logo into dots. A path unit
+A program draws every app's icon in one style from the app's own symbol, or, where there is none, filters the app's logo: into dots, or
+into a drawing in one colour on a soft tile, depending on the style. A path unit
 runs it whenever an app is installed. The app "App Icons" picks the style.
 
 ## Keyboard (package `stevia`)
