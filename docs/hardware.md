@@ -93,3 +93,15 @@ which way round), with role switching and the 5 V output. Not done yet.
 
 Samsung EA8076 command mode panel, 1080x2340, 60 Hz, with a notch and round corners (`packages/grus-support/files/xiaomi,grus.json`).
 The fingerprint sensor under the glass is a Goodix chip behind the secure world. It answers, and that is as far as it goes.
+
+**Faster than 60 Hz:** the panel's oscillator follows the DSI clock, so a faster pixel clock makes it refresh faster. With
+`panel_samsung_ea8076.fast_modes=1` on the kernel command line the driver also offers 66, 72 and 75 Hz. Measured on one phone: 75.1 Hz, 6 of
+481 pictures late while the top panel is moved (60 Hz: 0 of 387), and the rate survives switching the screen off and on. **This is more than the panel
+is specified for**: on Android, people reported a green tint at 75 Hz on single phones and a fingerprint sensor that stopped working at 85 Hz. What it
+costs in battery has not been measured. 60 Hz stays the default; choose another rate in the running session:
+
+```sh
+wlr-randr --output DSI-1 --custom-mode 1080x2340@75Hz     # back: wlr-randr --output DSI-1 --preferred
+```
+
+phoc remembers the choice. Use `--custom-mode`: phoc 0.57 ignores `--mode` for any mode but the preferred one.

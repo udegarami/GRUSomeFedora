@@ -2,6 +2,8 @@ Subject: drm/panel: add a driver for Samsung EA8076 based Xiaomi panels
 
 The 1080x2340 AMOLED of the Mi 9 SE. The start-up sequences come from Xiaomi's published device tree; relatives of the panel are in the
 Mi 9 Lite and the CC9 Meitu Edition (not tested). Also offers a full brightness mode for the area over the fingerprint sensor.
+With panel_samsung_ea8076.fast_modes=1 on the kernel command line it also offers 66, 72 and 75 Hz, which is more than the panel is
+specified for.
 
 --- a/drivers/gpu/drm/panel/Kconfig
 +++ b/drivers/gpu/drm/panel/Kconfig
@@ -32,7 +34,7 @@ Mi 9 Lite and the CC9 Meitu Edition (not tested). Also offers a full brightness 
  obj-$(CONFIG_DRM_PANEL_SAMSUNG_DB7430) += panel-samsung-db7430.o
 --- /dev/null
 +++ b/drivers/gpu/drm/panel/panel-samsung-ea8076.c
-@@ -0,0 +1,504 @@
+@@ -0,0 +1,536 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Samsung EA8076 based 1080x2340 AMOLED command mode DSI panels used in
@@ -264,12 +266,44 @@ Mi 9 Lite and the CC9 Meitu Edition (not tested). Also offers a full brightness 
 +	return 0;
 +}
 +
++/*
++ * The panel is specified for 60 Hz. Its oscillator follows the DSI clock, so
++ * the same timing with a faster pixel clock makes it refresh faster. Measured
++ * on a Mi 9 SE on the TE line: 66.1, 71.9 and 75.1 Hz while pictures are sent.
++ * This is out of specification, so the modes are only offered with
++ * panel_samsung_ea8076.fast_modes=1, and 60 Hz stays the preferred one.
++ */
++static bool ea8076_fast_modes;
++module_param_named(fast_modes, ea8076_fast_modes, bool, 0444);
++MODULE_PARM_DESC(fast_modes, "Also offer 66, 72 and 75 Hz (out of specification)");
++
++static const unsigned int ea8076_fast_rates[] = { 66, 72, 75 };
++
 +static int ea8076_get_modes(struct drm_panel *panel,
 +			    struct drm_connector *connector)
 +{
 +	struct ea8076 *ctx = to_ea8076(panel);
++	struct drm_display_mode *mode;
++	unsigned int i;
++	int n;
 +
-+	return drm_connector_helper_get_modes_fixed(connector, ctx->desc->mode);
++	n = drm_connector_helper_get_modes_fixed(connector, ctx->desc->mode);
++	if (n <= 0 || !ea8076_fast_modes)
++		return n;
++
++	for (i = 0; i < ARRAY_SIZE(ea8076_fast_rates); i++) {
++		mode = drm_mode_duplicate(connector->dev, ctx->desc->mode);
++		if (!mode)
++			break;
++		mode->clock = mode->htotal * mode->vtotal *
++			      ea8076_fast_rates[i] / 1000;
++		mode->type = DRM_MODE_TYPE_DRIVER;
++		drm_mode_set_name(mode);
++		drm_mode_probed_add(connector, mode);
++		n++;
++	}
++
++	return n;
 +}
 +
 +static const struct drm_panel_funcs ea8076_panel_funcs = {
