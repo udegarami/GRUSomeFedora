@@ -45,7 +45,7 @@ Start with [docs/installing.md](docs/installing.md). If you port another phone w
 
 ## How this was made
 
-Nearly all code and text here was written by an AI, Claude by Anthropic, working on the real phone. The owner of the phone decided what to
+Nearly all code and text here was written by an AI, working on the real phone. The owner of the phone decided what to
 build, tried it out and reported what was wrong. Please keep that in mind when you
 
 * **reuse a patch**: it has been tested on one phone, and no kernel or package maintainer has reviewed it;
